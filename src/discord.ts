@@ -30,10 +30,11 @@ import {
   type ContextMessage,
 } from "./context.js";
 import {
-  isLeadReaction,
+  emojiDisplay,
   leadPointer,
   leadSeedTurn,
   leadThreadName,
+  matchLeadReaction,
   type LeadIntakeConfig,
   type LeadSource,
 } from "./leads.js";
@@ -86,7 +87,7 @@ export class DiscordController {
       const lead = this.config.leadIntake;
       console.log(
         lead
-          ? `Lead intake armed: ${lead.emoji} in channel ${lead.channelId}`
+          ? `Lead intake armed: ${lead.reactions.map((r) => r.display).join(" ")} in channel ${lead.channelId}`
           : "Lead intake disabled (set GROOKIE_LEAD_CHANNEL_ID to arm it)",
       );
       void this.catchUp().catch((error: unknown) => {
@@ -210,7 +211,8 @@ export class DiscordController {
     // Cheapest checks first: most reactions in the guild are not lead flags, and none
     // of these need a REST call - the emoji and the message id are on the partial.
     if (reactor.bot) return;
-    if (!isLeadReaction(rawReaction.emoji.name, config)) return;
+    const trigger = matchLeadReaction(rawReaction.emoji, config);
+    if (!trigger) return;
     const messageId = rawReaction.message.id;
     if (this.store.hasLeadIntake(messageId)) return;
     if (this.processingMessageIds.has(`lead:${messageId}`)) return;
@@ -235,7 +237,7 @@ export class DiscordController {
         return;
       }
 
-      await this.startLeadIntake(message, member.displayName, config);
+      await this.startLeadIntake(message, member.displayName, config, emojiDisplay(rawReaction.emoji));
     } finally {
       this.processingMessageIds.delete(`lead:${messageId}`);
     }
@@ -245,13 +247,14 @@ export class DiscordController {
     message: Message,
     reactorName: string,
     config: LeadIntakeConfig,
+    emoji: string,
   ): Promise<void> {
     const source = leadSourceOf(message, reactorName);
     // Discord threads branch from a message in their own channel, so a flag raised
     // elsewhere is quoted into the leads channel first and threaded from the quote.
     const anchor = isInChannel(message, config.channelId)
       ? message
-      : await this.postLeadPointer(source, config);
+      : await this.postLeadPointer(source, config, emoji);
     const thread = await this.ensureThread(anchor, {
       name: leadThreadName(source),
       autoArchive: autoArchiveFor(anchor),
@@ -267,7 +270,7 @@ export class DiscordController {
       authorId: this.client.user?.id ?? "0",
       authorName: "lead-intake",
       timestamp: formatTimestamp(Date.now()),
-      content: leadSeedTurn(source, threadUrlOf(thread), config),
+      content: leadSeedTurn(source, threadUrlOf(thread), config.scriptPath, emoji),
     });
     console.log(
       `Started lead intake for Discord message ${message.id} in thread ${thread.id}`,
@@ -277,6 +280,7 @@ export class DiscordController {
   private async postLeadPointer(
     source: LeadSource,
     config: LeadIntakeConfig,
+    emoji: string,
   ): Promise<Message> {
     const channel = await this.client.channels.fetch(config.channelId);
     // `isTextBased` alone still includes channel types that cannot be posted to.
@@ -286,7 +290,7 @@ export class DiscordController {
       );
     }
     // Needs View Channel, Send Messages and Create Public Threads in that channel.
-    return channel.send(leadPointer(source, config.emoji));
+    return channel.send(leadPointer(source, emoji));
   }
 
   private async catchUp(): Promise<void> {

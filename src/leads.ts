@@ -13,10 +13,33 @@ import { fileURLToPath } from "node:url";
 export interface LeadIntakeConfig {
   /** Channel the intake thread is created in (`#leads`). */
   channelId: string;
-  /** Reaction that triggers an intake, compared with `normalizeEmoji`. */
-  emoji: string;
-  /** Script that records the contact once the interview has answers. */
+  /**
+   * Reactions that trigger an intake. A list rather than one emoji because the guild
+   * has both a unicode flag and its own `:grookie:` emote, and either means the same.
+   */
+  reactions: LeadReaction[];
+  /**
+   * Script that records the lead once the interview has answers. It shells out to
+   * `norm-cli records` - the only write door that replicates - so the bridge never
+   * touches n0me's database itself.
+   */
   scriptPath: string;
+}
+
+/**
+ * One reaction we treat as a lead flag.
+ *
+ * Custom emoji are identified by `id`: two guilds can have an emoji named `grookie`,
+ * and the name alone cannot tell them apart. `name` is what the gateway event calls it
+ * (unicode sequence, or the emote's name) and `display` is how we render it back.
+ */
+export interface LeadReaction {
+  /** Discord's custom-emoji snowflake; undefined for a unicode emoji. */
+  id?: string;
+  /** Unicode sequence, or the custom emoji's name. Stored normalized. */
+  name?: string;
+  /** What to print in the messages we post. */
+  display: string;
 }
 
 /** Discord's own hard limit is 2000; leave room for the framing around the quote. */
@@ -38,12 +61,86 @@ export function normalizeEmoji(name: string): string {
   return name.replace(/\uFE0F/g, "").trim();
 }
 
-export function isLeadReaction(
-  emojiName: string | null | undefined,
+/** `<:name:id>` / `<a:name:id>` - how Discord renders a custom emoji in a message. */
+const CUSTOM_EMOJI = /^<a?:([A-Za-z0-9_]{2,50}):(\d{15,25})>$/;
+/** Discord's own rules for an emote name, so `grookie` is recognisable as one. */
+const EMOJI_NAME = /^[A-Za-z0-9_]{2,50}$/;
+
+export const DEFAULT_LEAD_REACTION = "🤝";
+
+/** The emoji fields a reaction event carries: id is null for unicode, set for emotes. */
+export interface ReactionEmoji {
+  name?: string | null;
+  id?: string | null;
+  animated?: boolean | null;
+}
+
+/**
+ * Parse one trigger token. Accepts a unicode emoji (`🤝`), an emote name (`grookie` or
+ * `:grookie:`), or the rendered custom-emoji form (`<:grookie:1571671023894536272>`).
+ * Blank tokens come back undefined so a trailing comma in the env var is harmless.
+ */
+export function parseLeadReaction(token: string): LeadReaction | undefined {
+  const raw = token.trim();
+  if (!raw) return undefined;
+
+  // The groups are required by the pattern, but the match array is still indexed.
+  const custom = CUSTOM_EMOJI.exec(raw);
+  if (custom?.[1] && custom[2]) {
+    return { id: custom[2], name: normalizeEmoji(custom[1]), display: raw };
+  }
+
+  // Colons are how people write emoji (`:grookie:`), not part of the name.
+  const bare = raw.replace(/^:+|:+$/g, "");
+  if (EMOJI_NAME.test(bare)) {
+    // Name-only means it would also fire for a same-named emote from another guild.
+    // That is fine for a flag emoji; use the `<:name:id>` form when it is not.
+    return { name: normalizeEmoji(bare), display: `:${bare}:` };
+  }
+
+  const unicode = normalizeEmoji(raw);
+  return unicode ? { name: unicode, display: unicode } : undefined;
+}
+
+/** Comma-separated list of triggers, in the forms `parseLeadReaction` accepts. */
+export function parseLeadReactions(value: string): LeadReaction[] {
+  const parsed = value.split(",").map(parseLeadReaction);
+  const reactions = parsed.filter((r): r is LeadReaction => r !== undefined);
+  if (reactions.length === 0) {
+    throw new Error(`GROOKIE_LEAD_REACTION_EMOJI contains no emoji (got ${JSON.stringify(value)})`);
+  }
+  return reactions;
+}
+
+/**
+ * Which trigger, if any, a reaction matches. A custom emoji matches on its id - names
+ * collide across guilds - while a bare-name trigger still matches by name so `grookie`
+ * works without looking the id up. A unicode reaction can never match an emote.
+ */
+export function matchLeadReaction(
+  emoji: ReactionEmoji,
   config: LeadIntakeConfig,
-): boolean {
-  if (!emojiName) return false;
-  return normalizeEmoji(emojiName) === normalizeEmoji(config.emoji);
+): LeadReaction | undefined {
+  const name = emoji.name ? normalizeEmoji(emoji.name) : undefined;
+  const id = emoji.id ?? undefined;
+  if (!name && !id) return undefined;
+  return config.reactions.find((trigger) =>
+    id
+      ? trigger.id === id || (trigger.id === undefined && trigger.name === name)
+      : trigger.id === undefined && trigger.name === name,
+  );
+}
+
+/**
+ * Render a reaction the way it shows up in a message. Custom emoji need the
+ * `<:name:id>` form - a bare `:name:` is plain text to Discord - so the pointer gets
+ * the emote that actually fired rather than whatever form the config happened to use.
+ */
+export function emojiDisplay(emoji: ReactionEmoji): string {
+  const name = emoji.name ?? "reaction";
+  return emoji.id
+    ? `<${emoji.animated ? "a" : ""}:${name}:${emoji.id}>`
+    : name;
 }
 
 export interface LeadSource {
@@ -91,11 +188,12 @@ export function leadPointer(source: LeadSource, emoji: string): string {
 export function leadSeedTurn(
   source: LeadSource,
   threadUrl: string,
-  config: LeadIntakeConfig,
+  scriptPath: string,
+  emoji: string,
 ): string {
   const reactors = source.reactorNames.join(", ") || "someone";
   return [
-    `lead intake - ${normalizeEmoji(config.emoji)} reaction from ${reactors} on a message by ${source.authorName} in #${source.channelName} (${source.timestamp}).`,
+    `lead intake - ${emoji} reaction from ${reactors} on a message by ${source.authorName} in #${source.channelName} (${source.timestamp}).`,
     "",
     quote(source.content, source.attachmentCount, source.url),
     "",
@@ -108,9 +206,12 @@ export function leadSeedTurn(
     "That is all. Do not ask for contact details or deal size. If a person is needed for",
     `the record, take ${source.authorName} from the message above and say so.`,
     "",
-    "Once the company is in and question two is answered, record it:",
+    "Once the company is in and question two is answered, record it. That script writes",
+    "through `norm-cli records` - company, then contact with contact_type Lead, then link,",
+    "then the feature request. Never write n0me's sqlite directly and never drop a file in",
+    "its inbox/: neither replicates to the laptops, and nothing reads that directory.",
     "",
-    `  python3 ${config.scriptPath} --company '<name>' --company-description '<what this is about>' \\`,
+    `  python3 ${scriptPath} --company '<name>' --company-description '<what this is about>' \\`,
     "    --domain '<domain, if anyone knows one>' --feature '<title from --features>' \\",
     `    --person-name '${source.authorName.replace(/\n/g, " ")}' \\`,
     `    --source-url ${source.url} --thread-url ${threadUrl} --body - <<'LEAD'`,
@@ -118,9 +219,13 @@ export function leadSeedTurn(
     "LEAD",
     "",
     "Use `--no-feature` instead of `--feature` and `--body` when the answer is that this",
-    "is not a product request. `--dry-run` shows the record without writing it.",
+    "is not a product request. `--dry-run` prints the record without writing; `--show-ids`",
+    "prints the record UUIDs to keep with the task.",
     "If it says n0me already has that company or contact, do not force it - say so here",
-    "and ask whether to update what is there. If nobody answers after one nudge, stop and",
+    "and ask whether to update what is there. If a step times out, run the same command",
+    "again: it keeps the UUIDs and resumes rather than creating a second company. If it",
+    "says the profile cannot be opened, say so here - that needs an operator to restart the",
+    "n0me service, and nothing was written. If nobody answers after one nudge, stop and",
     "say the intake was dropped rather than asking again.",
   ].join("\n");
 }

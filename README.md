@@ -69,16 +69,25 @@ state file is written with restrictive permissions and atomically replaced after
 
 ## Lead intake
 
-Someone who sees a sales signal in any channel reacts with 🤝 to the message. That opens a
-thread in the leads channel and Grookie asks two questions and nothing else: what company
-they work for (name, description, domain), and whether it is a feature request - if so,
-which one, with the flagged message as the body.
+Someone who sees a sales signal in any channel reacts with a flag emoji (🤝, or the guild's
+`:grookie:` emote) to the message. That opens a thread in the leads channel and Grookie
+asks two questions and nothing else: what company they work for (name, description,
+domain), and whether it is a feature request - if so, which one, with the flagged message
+as the body.
 
 ```sh
 GROOKIE_LEAD_CHANNEL_ID=1234567890123456789   # #leads channel id; unset means the trigger is off
-GROOKIE_LEAD_REACTION_EMOJI=🤝                 # what counts as a lead flag
+GROOKIE_LEAD_REACTION_EMOJI=🤝                 # one flag emoji; defaults to 🤝
+GROOKIE_LEAD_REACTION_EMOJIS=                  # extra flags, comma-separated (see below)
 GROOKIE_LEAD_SCRIPT=                            # defaults to scripts/lead-add.py
 ```
+
+A trigger is a unicode emoji (`🤝`), an emote name (`grookie`), or the rendered form of a
+custom emoji (`<:grookie:1571671023894536272>`). Prefer the rendered form: custom emoji
+then match on their id, so an unrelated emote that happens to be named `grookie` in
+another guild cannot open threads. Both variables are read and the lists are unioned -
+the plural one is ignored by builds that predate it, which keeps a rollback to an older
+`dist` flagging with 🤝 instead of going deaf.
 
 Details worth knowing before changing this:
 
@@ -93,14 +102,29 @@ Details worth knowing before changing this:
   than in the 10 minute message window: re-reacting must not open a second one.
 
 `scripts/lead-add.py` is what the intake ends with. `--features` lists the product features
-so the second question offers real options; the record itself goes to the n0me inbox
-(`lead-<uuid>.json` in `~/Library/Application Support/n0me/inbox` by default). It refuses to
-queue a company or contact the CRM already has - domains come from `company_identifiers` -
-unless told otherwise, and an answer naming a feature that does not exist yet is kept as
-text rather than dropped. It does **not** write the CRM database: n0me's tables are CRDT
-projections and the running service holds the sync engine open, so a row inserted from
-outside would not replicate. Until n0me grows an inbox importer, records queue up here and
-are not visible in Contacts.
+so the second question offers real options; the record itself is written with
+`norm-cli records`, n0me's own CLI: `records list` to check for a company or contact that
+is already there, then `create company`, `create contact` with `contact_type: "Lead"`,
+`link`, then `create feature_request` with `context.company_id` and `person_id` set. It
+never opens n0me's sqlite to write: those tables are projections of a CRDT the running
+service owns, so a row inserted from outside would not replicate to the laptops and the
+next projection pass would drop it. The `inbox/` drop directory this script used to write
+is not read by anything, and is no longer written to.
+
+- The three record ids are UUIDs minted before the first write and kept in a manifest under
+  `~/Library/Application Support/grookie/leads/`, keyed on the flagged message. A step that
+  times out is read back with `records get` instead of guessed at, so re-running the same
+  command resumes where it stopped rather than creating a second company.
+- `company` has no `domain` field, so `--domain` becomes the company `url` and is also named
+  in the description - `records list --search` is full-text, so it still finds the match.
+- `feature` is not a records kind, so `--features` reads the backlog from the database,
+  read-only. Only writes have to go through the CLI.
+- An answer naming a feature that does not exist yet is kept as text rather than dropped, and
+  a new request lands in `triage` with no `feature_id` - triage is a human decision.
+- Writes need the n0me service to expose the records control socket. A service running an
+  older build does not, and the profile is locked while it runs: the script then reports
+  that and writes nothing. `python3 scripts/grookie/update.py` in the n0me checkout updates
+  the binary, the LaunchDaemon, and the service in one go.
 
 ## Running it
 
