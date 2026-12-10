@@ -81,6 +81,9 @@ export function loadConfig(): Config {
  *
  * Entries are normalized so a client that sends the variation-selector form still
  * matches, and a `<:name:id>` entry matches a custom emoji by id.
+ *
+ * The 🤝 default applies only when *neither* variable is set, so arming an extra flag
+ * silently replaces it: prod sets both variables to keep 🤝 and the `:grookie:` emote.
  */
 function leadIntakeConfig(): LeadIntakeConfig | undefined {
   const channelId = process.env.GROOKIE_LEAD_CHANNEL_ID?.trim();

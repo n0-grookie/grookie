@@ -87,7 +87,11 @@ custom emoji (`<:grookie:1571671023894536272>`). Prefer the rendered form: custo
 then match on their id, so an unrelated emote that happens to be named `grookie` in
 another guild cannot open threads. Both variables are read and the lists are unioned -
 the plural one is ignored by builds that predate it, which keeps a rollback to an older
-`dist` flagging with 🤝 instead of going deaf.
+`dist` flagging with 🤝 instead of going deaf. The 🤝 default only holds while *neither*
+variable is set, so arming an extra flag means listing both; prod `.env` sets
+`GROOKIE_LEAD_REACTION_EMOJI=🤝` and `GROOKIE_LEAD_REACTION_EMOJIS=<:grookie:…>` to keep the
+flag and the guild emote. The line the bridge logs at boot is the check: `Lead intake armed:
+🤝 <:grookie:…> in channel …`.
 
 Details worth knowing before changing this:
 
