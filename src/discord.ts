@@ -1,525 +1,328 @@
 import {
-  Client,
-  Events,
-  GatewayIntentBits,
-  SnowflakeUtil,
-  ForumChannel,
-  type GuildBasedChannel,
-  type Guild,
-  type Message,
-  MediaChannel,
-  NewsChannel,
-  TextChannel,
-  type AnyThreadChannel,
-  type ThreadChannel,
+	ActionRowBuilder,
+	ButtonBuilder,
+	type ButtonInteraction,
+	ButtonStyle,
+	ChannelType,
+	Client,
+	Events,
+	ForumChannel,
+	GatewayIntentBits,
+	type Guild,
+	type GuildBasedChannel,
+	type GuildMember,
+	MediaChannel,
+	type Message,
+	MessageFlags,
+	NewsChannel,
+	SnowflakeUtil,
+	TextChannel,
+	type AnyThreadChannel,
+	type ThreadChannel,
 } from "discord.js";
 
-import type { Config } from "./config.js";
-import {
-  formatReplyPrefix,
-  formatTimestamp,
-  removeGrookieMention,
-  type ContextMessage,
-} from "./context.js";
-import { GrookieAgent, type AgentEventHandler } from "./agent.js";
-import { StateStore } from "./store.js";
+import type { ApprovalRequest, ChatPort, IncomingMessage } from "./chat.ts";
+import type { Config } from "./config.ts";
+import { formatTimestamp, stripMention } from "./format.ts";
+import type { Grookie } from "./grookie.ts";
 
-const DISCORD_MESSAGE_LIMIT = 2_000;
-const MESSAGE_WINDOW_MS = 10 * 60 * 1_000;
-const MESSAGE_PAGE_SIZE = 100;
-
-export class DiscordController {
-  private readonly client = new Client({
-    intents: [
-      GatewayIntentBits.Guilds,
-      GatewayIntentBits.GuildMessages,
-      GatewayIntentBits.MessageContent,
-    ],
-  });
-  private readonly processingMessageIds = new Set<string>();
-  private readonly inaccessibleCatchUpChannels = new Set<string>();
-
-  public constructor(
-    private readonly config: Config,
-    private readonly agent: GrookieAgent,
-    private readonly store: StateStore,
-  ) {}
-
-  public async start(): Promise<void> {
-    this.client.once(Events.ClientReady, (client) => {
-      console.log(`Discord connected as ${client.user.tag}`);
-      void this.catchUp().catch((error: unknown) => {
-        console.error("Failed to catch up recent Discord messages:", error);
-      });
-    });
-    this.client.on(Events.MessageCreate, (message) => {
-      void this.considerMessage(message).catch((error: unknown) => {
-        console.error("Failed to handle Discord message:", error);
-      });
-    });
-    await this.client.login(this.config.discordToken);
-  }
-
-  private async considerMessage(
-    message: Message,
-    cutoff = Date.now() - MESSAGE_WINDOW_MS,
-    catchUp = false,
-  ): Promise<void> {
-    if (!(await isCandidateMessage(message, this.client.user, cutoff))) return;
-    if (
-      this.processingMessageIds.has(message.id) ||
-      this.store.hasProcessedMessage(message.id)
-    ) {
-      return;
-    }
-
-    this.processingMessageIds.add(message.id);
-    try {
-      if (!(await hasAllowedRole(message, this.config))) return;
-      await this.respondToMessage(message, catchUp);
-      this.store.markMessageProcessed(message.id, message.createdTimestamp);
-      await this.store.save();
-    } finally {
-      this.processingMessageIds.delete(message.id);
-    }
-  }
-
-  private async respondToMessage(
-    message: Message,
-    catchUp: boolean,
-  ): Promise<void> {
-    if (!this.client.user) throw new Error("Discord client is not ready");
-
-    const thread = await this.ensureThread(message);
-    const request = await toTurnMessage(message, this.client.user.id);
-
-    if (!removeGrookieMention(message.content, this.client.user.id)) {
-      await thread.send("What would you like me to help with?");
-      return;
-    }
-
-    if (
-      catchUp &&
-      (await this.agent.hasPersistedRequest(thread.id, request))
-    ) {
-      console.log(
-        `Skipping Discord message ${message.id}: already present in ${thread.id}`,
-      );
-      return;
-    }
-
-    const turn = new DiscordTurn(thread);
-    try {
-      await this.agent.respond(thread.id, request, turn.handle, {
-        leaveThread: async () => {
-          await thread.leave();
-          turn.markLeft();
-        },
-      });
-      await turn.finish();
-    } catch (error: unknown) {
-      await thread.send(
-        `I couldn't complete that response. Please try again.\nError: ${error}`,
-      );
-      throw error;
-    }
-  }
-
-  private async catchUp(): Promise<void> {
-    const cutoff = Date.now() - MESSAGE_WINDOW_MS;
-    this.inaccessibleCatchUpChannels.clear();
-    this.store.pruneProcessedMessages(cutoff);
-    await this.store.save();
-
-    let guildCount = 0;
-    for (const guild of this.client.guilds.cache.values()) {
-      guildCount += 1;
-      await this.catchUpGuild(guild, cutoff);
-    }
-    console.log(`Discord catch-up scan complete (${guildCount} guilds)`);
-    if (this.inaccessibleCatchUpChannels.size > 0) {
-      console.warn(
-        `Skipped ${this.inaccessibleCatchUpChannels.size} inaccessible Discord channels during catch-up`,
-      );
-    }
-  }
-
-  private async catchUpGuild(guild: Guild, cutoff: number): Promise<void> {
-    const channels = await guild.channels.fetch();
-    const messageChannels = new Map<string, HistoryChannel>();
-    const threadParents: ThreadParent[] = [];
-
-    for (const channel of channels.values()) {
-      if (!channel) continue;
-      if (isHistoryChannel(channel) && !channel.isThread()) {
-        messageChannels.set(channel.id, channel);
-      }
-      if (isThreadParent(channel)) threadParents.push(channel);
-    }
-
-    const activeThreads = await guild.channels.fetchActiveThreads();
-    for (const thread of activeThreads.threads.values()) {
-      if (isHistoryChannel(thread)) messageChannels.set(thread.id, thread);
-    }
-
-    for (const channel of messageChannels.values()) {
-      await this.scanChannel(channel, cutoff);
-    }
-    for (const parent of threadParents) {
-      await this.scanArchivedThreads(parent, cutoff);
-    }
-  }
-
-  private async scanChannel(
-    channel: HistoryChannel,
-    cutoff: number,
-  ): Promise<void> {
-    let messages: Message[];
-    try {
-      messages = await fetchRecentMessages(channel, cutoff);
-    } catch (error: unknown) {
-      if (isMissingAccessError(error)) {
-        this.inaccessibleCatchUpChannels.add(channel.id);
-        return;
-      }
-      console.error(`Failed to fetch Discord channel ${channel.id}:`, error);
-      return;
-    }
-
-    for (const message of messages) {
-      try {
-        await this.considerMessage(message, cutoff, true);
-      } catch (error: unknown) {
-        console.error(
-          `Failed to process Discord message ${message.id}:`,
-          error,
-        );
-      }
-    }
-  }
-
-  private async scanArchivedThreads(
-    parent: ThreadParent,
-    cutoff: number,
-  ): Promise<void> {
-    for (const type of ["public", "private"] as const) {
-      let before: Date | undefined;
-      while (true) {
-        let page;
-        try {
-          page = await parent.threads.fetchArchived({
-            type,
-            limit: MESSAGE_PAGE_SIZE,
-            ...(before ? { before } : {}),
-          });
-        } catch (error: unknown) {
-          if (isMissingAccessError(error)) {
-            this.inaccessibleCatchUpChannels.add(parent.id);
-            return;
-          }
-          console.error(
-            `Failed to fetch ${type} archived threads for ${parent.id}:`,
-            error,
-          );
-          break;
-        }
-
-        const threads = [...page.threads.values()];
-        if (threads.length === 0) break;
-        for (const thread of threads) {
-          if (isHistoryChannel(thread)) await this.scanChannel(thread, cutoff);
-        }
-
-        const archiveTimes = threads
-          .map((thread) => thread.archiveTimestamp)
-          .filter((timestamp): timestamp is number => timestamp !== null);
-        const oldest = Math.min(...archiveTimes);
-        if (!page.hasMore || !Number.isFinite(oldest) || oldest < cutoff) break;
-        before = new Date(oldest - 1);
-      }
-    }
-  }
-
-  private async ensureThread(message: Message): Promise<ThreadChannel> {
-    if (message.hasThread) {
-      const thread =
-        message.thread ??
-        ("threads" in message.channel
-          ? await message.channel.threads.fetch(message.id).catch(() => null)
-          : null);
-      if (thread) {
-        if (thread.archived) {
-          await thread.setArchived(false);
-        }
-        if (!thread.members.me) await thread.join();
-        return thread;
-      }
-    }
-
-    if (message.channel.isThread()) {
-      const thread = message.channel;
-      if (message.channel.archived) {
-        await message.channel.setArchived(
-          false,
-          "Respond to a recent Grookie mention",
-        );
-      }
-      if (!thread.members.me) await thread.join();
-      return thread;
-    }
-    if (!message.channel.isTextBased()) {
-      throw new Error(
-        "Grookie mentions must be sent in a text channel or thread",
-      );
-    }
-
-    const title = removeGrookieMention(
-      message.content,
-      this.client.user?.id ?? "",
-    ).replace(/\s+/g, " ");
-    return message.startThread({
-      name: `Grookie: ${title || "request"}`.slice(0, 100),
-      autoArchiveDuration: 1440,
-      reason: "Create a conversation thread for Grookie",
-    });
-  }
-}
-
-class DiscordTurn {
-  private readonly typing: TypingHeartbeat;
-  private assistantKey: string | undefined;
-  private assistantText = "";
-  private emittedAssistant = false;
-  private left = false;
-
-  public constructor(private readonly thread: ThreadChannel) {
-    this.typing = new TypingHeartbeat(thread);
-  }
-
-  public readonly handle: AgentEventHandler = async (event) => {
-    if (this.left) return;
-
-    if (event.type === "assistant") {
-      const key = event.otid ?? event.uuid;
-      if (this.assistantKey !== undefined && this.assistantKey !== key) {
-        await this.flushAssistant();
-      }
-      this.assistantKey = key;
-      this.emittedAssistant = true;
-      await this.typing.start();
-      this.assistantText += event.content;
-      return;
-    }
-
-    if (
-      event.type === "reasoning" ||
-      event.type === "tool_call" ||
-      event.type === "tool_result" ||
-      event.type === "result"
-    ) {
-      await this.flushAssistant();
-      this.typing.stop();
-    }
-
-    if (event.type === "result" && !event.success) {
-      throw new Error(event.errorDetail ?? event.error ?? "Letta turn failed");
-    }
-
-    if (event.type === "result" && !this.emittedAssistant && event.result) {
-      await this.sendMessage(event.result);
-    }
-  };
-
-  public async finish(): Promise<void> {
-    await this.flushAssistant();
-    this.typing.stop();
-  }
-
-  public markLeft(): void {
-    this.left = true;
-    this.typing.stop();
-  }
-
-  private async flushAssistant(): Promise<void> {
-    if (!this.assistantText) return;
-    const text = this.assistantText;
-    this.assistantText = "";
-    this.assistantKey = undefined;
-    this.typing.stop();
-    await this.sendMessage(text);
-  }
-
-  private async sendMessage(text: string): Promise<void> {
-    for (const chunk of splitForDiscord(text)) {
-      await this.thread.send(chunk);
-    }
-  }
-}
-
-class TypingHeartbeat {
-  private timer: ReturnType<typeof setInterval> | undefined;
-  private active = false;
-
-  public constructor(private readonly thread: ThreadChannel) {}
-
-  public async start(): Promise<void> {
-    if (this.active) return;
-    this.active = true;
-    await this.thread.sendTyping();
-    this.timer = setInterval(() => {
-      void this.thread.sendTyping().catch((error: unknown) => {
-        console.error(`Failed to refresh typing in thread ${this.thread.id}:`, error);
-      });
-    }, 5_000);
-  }
-
-  public stop(): void {
-    if (!this.timer) {
-      this.active = false;
-      return;
-    }
-    clearInterval(this.timer);
-    this.timer = undefined;
-    this.active = false;
-  }
-}
-
-function toContextMessage(message: Message): ContextMessage {
-  return {
-    id: message.id,
-    authorId: message.author.id,
-    authorName: message.member?.displayName ?? message.author.displayName,
-    timestamp: formatTimestamp(message.createdTimestamp),
-    content: message.content,
-  };
-}
-
-async function toTurnMessage(
-  message: Message,
-  botId: string,
-): Promise<ContextMessage> {
-  const request = toContextMessage(message);
-  const content = removeGrookieMention(message.content, botId);
-  if (!content) return { ...request, content };
-
-  const reference = message.reference?.messageId
-    ? await message.fetchReference().catch(() => null)
-    : null;
-  if (!reference) return { ...request, content };
-
-  const authorName =
-    reference.member?.displayName ?? reference.author.displayName;
-  const prefix = formatReplyPrefix(
-    authorName,
-    formatTimestamp(reference.createdTimestamp),
-  );
-  return { ...request, content: `${prefix}\n${content}` };
-}
+const PAGE_SIZE = 100;
+const APPROVAL_PREFIX = "grookie:approval:";
 
 type HistoryChannel = TextChannel | NewsChannel | AnyThreadChannel;
 type ThreadParent = TextChannel | NewsChannel | ForumChannel | MediaChannel;
+type Log = Pick<Console, "log" | "warn" | "error">;
 
-async function isCandidateMessage(
-  message: Message,
-  clientUser: Client["user"],
-  cutoff: number,
-): Promise<boolean> {
-  if (
-    message.author.bot ||
-    message.guild === null ||
-    clientUser === null ||
-    message.createdTimestamp < cutoff
-  ) {
-    return false;
-  }
-  if (message.mentions.users.has(clientUser.id)) return true;
-  if (!message.channel.isThread()) return false;
+/**
+ * Discord side of Grookie: turns messages from allowed members into submissions, posts what Grookie says, and turns
+ * admins' button presses into approval decisions. Holds no state of its own; everything durable is in the Harness.
+ */
+export class DiscordBridge implements ChatPort {
+	readonly client = new Client({
+		intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
+	});
+	readonly #config: Config;
+	readonly #log: Log;
+	#grookie: Grookie | undefined;
+	#catchUp: Promise<void> | undefined;
 
-  const member =
-    message.channel.members.me ??
-    (await message.channel.members.fetchMe().catch(() => null));
-  return member !== null;
+	constructor(config: Config, log: Log = console) {
+		this.#config = config;
+		this.#log = log;
+	}
+
+	/** Connect and start handling events. Every (re)identify scans recent messages for ones missed while away. */
+	async start(grookie: Grookie): Promise<void> {
+		this.#grookie = grookie;
+		this.client.on(Events.ShardReady, () => {
+			this.#log.log(`Discord ready as ${this.client.user?.tag}`);
+			this.#catchUp ??= this.#scanRecent()
+				.catch((error: unknown) => this.#log.error("Catch-up failed:", error))
+				.finally(() => {
+					this.#catchUp = undefined;
+				});
+		});
+		this.client.on(Events.MessageCreate, (message) => {
+			void this.#consider(message, Date.now() - this.#config.catchUpMs).catch((error: unknown) =>
+				this.#log.error(`Failed to handle message ${message.id}:`, error),
+			);
+		});
+		this.client.on(Events.InteractionCreate, (interaction) => {
+			if (!interaction.isButton() || !interaction.customId.startsWith(APPROVAL_PREFIX)) return;
+			void this.#onApproval(interaction).catch((error: unknown) =>
+				this.#log.error("Failed to handle an approval:", error),
+			);
+		});
+		await this.client.login(this.#config.discordToken);
+	}
+
+	async stop(): Promise<void> {
+		await this.client.destroy();
+	}
+
+	// ─── ChatPort ────────────────────────────────────────────────────────────
+
+	async send(threadId: string, content: string, nonce: string): Promise<void> {
+		const thread = await this.#thread(threadId);
+		await thread.send({ content, nonce, enforceNonce: true, allowedMentions: { parse: [] } });
+	}
+
+	async typing(threadId: string): Promise<void> {
+		await (await this.#thread(threadId)).sendTyping();
+	}
+
+	async leave(threadId: string): Promise<void> {
+		await (await this.#thread(threadId)).leave();
+	}
+
+	async askApproval(threadId: string, request: ApprovalRequest): Promise<void> {
+		const thread = await this.#thread(threadId);
+		const roles = [...this.#config.adminRoleIds].map((id) => `<@&${id}>`).join(" ");
+		const buttons = new ActionRowBuilder<ButtonBuilder>().addComponents(
+			new ButtonBuilder()
+				.setCustomId(`${APPROVAL_PREFIX}${request.taskId}:allow`)
+				.setLabel("Approve")
+				.setStyle(ButtonStyle.Success),
+			new ButtonBuilder()
+				.setCustomId(`${APPROVAL_PREFIX}${request.taskId}:deny`)
+				.setLabel("Deny")
+				.setStyle(ButtonStyle.Danger),
+		);
+		await thread.send({
+			content: `**${request.title}**\n${request.body}\n-# Needs ${roles}`.slice(0, 2_000),
+			components: [buttons],
+			nonce: request.nonce,
+			enforceNonce: true,
+			allowedMentions: { roles: [...this.#config.adminRoleIds] },
+		});
+	}
+
+	// ─── Intake ──────────────────────────────────────────────────────────────
+
+	async #consider(message: Message, cutoff: number): Promise<void> {
+		const me = this.client.user;
+		if (me === null || this.#grookie === undefined) return;
+		if (!(await isCandidate(message, me.id, cutoff))) return;
+		const member = await memberOf(message);
+		if (member === null || !hasRole(member, this.#config.allowedRoleIds)) return;
+
+		const thread = await this.#ensureThread(message, me.id);
+		await this.#grookie.ingest(await toIncoming(message, thread, me.id));
+	}
+
+	async #ensureThread(message: Message, botId: string): Promise<ThreadChannel> {
+		if (message.channel.isThread()) {
+			const thread = message.channel;
+			if (thread.archived) await thread.setArchived(false, "Answer a Grookie message");
+			if (!thread.members.me) await thread.join();
+			return thread;
+		}
+		if (message.hasThread) {
+			const thread =
+				message.thread ??
+				("threads" in message.channel ? await message.channel.threads.fetch(message.id).catch(() => null) : null);
+			if (thread) {
+				if (thread.archived) await thread.setArchived(false, "Answer a Grookie message");
+				if (!thread.members.me) await thread.join();
+				return thread;
+			}
+		}
+		if (message.channel.type !== ChannelType.GuildText && message.channel.type !== ChannelType.GuildAnnouncement) {
+			throw new Error("Grookie mentions must be in a text channel or a thread");
+		}
+		const title = stripMention(message.content, botId).replace(/\s+/g, " ");
+		return message.startThread({
+			name: `Grookie: ${title || "request"}`.slice(0, 100),
+			autoArchiveDuration: 1440,
+			reason: "A conversation thread for Grookie",
+		});
+	}
+
+	/** Look at every recent message Grookie can read; submissions deduplicate by message ID. */
+	async #scanRecent(): Promise<void> {
+		const cutoff = Date.now() - this.#config.catchUpMs;
+		let inaccessible = 0;
+		for (const guild of this.client.guilds.cache.values()) {
+			inaccessible += await this.#scanGuild(guild, cutoff);
+		}
+		this.#log.log(`Catch-up done${inaccessible > 0 ? ` (${inaccessible} channels not readable)` : ""}`);
+	}
+
+	async #scanGuild(guild: Guild, cutoff: number): Promise<number> {
+		const channels = await guild.channels.fetch();
+		const history = new Map<string, HistoryChannel>();
+		const parents: ThreadParent[] = [];
+		for (const channel of channels.values()) {
+			if (channel === null) continue;
+			if (isHistoryChannel(channel) && !channel.isThread()) history.set(channel.id, channel);
+			if (isThreadParent(channel)) parents.push(channel);
+		}
+		for (const thread of (await guild.channels.fetchActiveThreads()).threads.values()) {
+			if (isHistoryChannel(thread)) history.set(thread.id, thread);
+		}
+		let inaccessible = 0;
+		for (const parent of parents) {
+			try {
+				for (const thread of await archivedSince(parent, cutoff)) history.set(thread.id, thread);
+			} catch (error) {
+				if (!isMissingAccess(error)) throw error;
+				inaccessible += 1;
+			}
+		}
+		for (const channel of history.values()) {
+			let messages: Message[];
+			try {
+				messages = await messagesSince(channel, cutoff);
+			} catch (error) {
+				if (!isMissingAccess(error)) throw error;
+				inaccessible += 1;
+				continue;
+			}
+			for (const message of messages) {
+				await this.#consider(message, cutoff).catch((error: unknown) =>
+					this.#log.error(`Failed to catch up message ${message.id}:`, error),
+				);
+			}
+		}
+		return inaccessible;
+	}
+
+	// ─── Approvals ───────────────────────────────────────────────────────────
+
+	async #onApproval(interaction: ButtonInteraction): Promise<void> {
+		const [taskId, verdict] = interaction.customId.slice(APPROVAL_PREFIX.length).split(":");
+		const member = interaction.inCachedGuild()
+			? interaction.member
+			: await interaction.guild?.members.fetch(interaction.user.id).catch(() => null);
+		if (member == null || !hasRole(member, this.#config.adminRoleIds)) {
+			await interaction.reply({ content: "Only admins can decide this.", flags: MessageFlags.Ephemeral });
+			return;
+		}
+		if (this.#grookie === undefined || taskId === undefined || !/^\d+$/.test(taskId)) return;
+		const allow = verdict === "allow";
+		const by = member.displayName;
+		const result = await this.#grookie.decide(Number(taskId), allow, by);
+		const outcome =
+			result === "delivered"
+				? `${allow ? "Approved" : "Denied"} by ${by}.`
+				: result === "duplicate"
+					? "This was already decided."
+					: "This request is no longer waiting for a decision.";
+		const footer = `\n-# ${outcome}`;
+		const question = interaction.message.content.replace(/\n-# Needs .*$/s, "").slice(0, 2_000 - footer.length);
+		await interaction.update({ content: `${question}${footer}`, components: [] });
+	}
+
+	async #thread(threadId: string): Promise<ThreadChannel> {
+		const channel = await this.client.channels.fetch(threadId);
+		if (channel === null || !channel.isThread()) throw new Error(`Channel ${threadId} is not a thread`);
+		return channel;
+	}
 }
 
-function isHistoryChannel(
-  channel: GuildBasedChannel | null,
-): channel is HistoryChannel {
-  return Boolean(channel?.isTextBased() && "messages" in channel);
+async function toIncoming(message: Message, thread: ThreadChannel, botId: string): Promise<IncomingMessage> {
+	let text = stripMention(message.content, botId);
+	const reference = message.reference?.messageId ? await message.fetchReference().catch(() => null) : null;
+	if (reference !== null) {
+		const name = reference.member?.displayName ?? reference.author.displayName;
+		text = `(replying to ${name}'s message at ${formatTimestamp(reference.createdTimestamp)})\n${text}`;
+	}
+	if (message.attachments.size > 0) {
+		const files = [...message.attachments.values()].map((file) => `- ${file.name} (${file.contentType ?? "file"}): ${file.url}`);
+		text = `${text}\nAttachments:\n${files.join("\n")}`;
+	}
+	return {
+		threadId: thread.id,
+		guildId: thread.guildId,
+		threadName: thread.name,
+		messageId: message.id,
+		authorId: message.author.id,
+		authorName: message.member?.displayName ?? message.author.displayName,
+		createdAt: message.createdTimestamp,
+		text: text === "" ? "(mentioned you without a message)" : text,
+	};
+}
+
+/** A message Grookie should answer: a mention, or any message in a thread Grookie is a member of. */
+async function isCandidate(message: Message, botId: string, cutoff: number): Promise<boolean> {
+	if (message.author.bot || message.guild === null || message.createdTimestamp < cutoff) return false;
+	if (message.system) return false;
+	if (message.mentions.users.has(botId)) return true;
+	if (!message.channel.isThread()) return false;
+	const me = message.channel.members.me ?? (await message.channel.members.fetchMe().catch(() => null));
+	return me !== null;
+}
+
+async function memberOf(message: Message): Promise<GuildMember | null> {
+	return message.member ?? (await message.guild?.members.fetch(message.author.id).catch(() => null)) ?? null;
+}
+
+function hasRole(member: GuildMember, roles: Set<string>): boolean {
+	return member.roles.cache.some((role) => roles.has(role.id));
+}
+
+function isHistoryChannel(channel: GuildBasedChannel | null): channel is HistoryChannel {
+	return Boolean(channel?.isTextBased() && "messages" in channel);
 }
 
 function isThreadParent(channel: GuildBasedChannel): channel is ThreadParent {
-  return (
-    channel instanceof TextChannel ||
-    channel instanceof NewsChannel ||
-    channel instanceof ForumChannel ||
-    channel instanceof MediaChannel
-  );
+	return (
+		channel instanceof TextChannel ||
+		channel instanceof NewsChannel ||
+		channel instanceof ForumChannel ||
+		channel instanceof MediaChannel
+	);
 }
 
-function isMissingAccessError(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    error.code === 50001
-  );
+function isMissingAccess(error: unknown): boolean {
+	return typeof error === "object" && error !== null && "code" in error && error.code === 50001;
 }
 
-async function hasAllowedRole(
-  message: Message,
-  config: Config,
-): Promise<boolean> {
-  if (!message.guild) return false;
-  const member =
-    message.member ??
-    (await message.guild.members.fetch(message.author.id).catch(() => null));
-  return (
-    member !== null &&
-    member.roles.cache.some((role) => config.allowedRoleIds.has(role.id))
-  );
+async function archivedSince(parent: ThreadParent, cutoff: number): Promise<AnyThreadChannel[]> {
+	const found: AnyThreadChannel[] = [];
+	for (const type of ["public", "private"] as const) {
+		let before: Date | undefined;
+		for (;;) {
+			const page = await parent.threads.fetchArchived({ type, limit: PAGE_SIZE, ...(before ? { before } : {}) });
+			const threads = [...page.threads.values()];
+			found.push(...threads.filter((thread) => (thread.archiveTimestamp ?? 0) >= cutoff));
+			const oldest = Math.min(...threads.map((thread) => thread.archiveTimestamp ?? 0));
+			if (!page.hasMore || threads.length === 0 || oldest < cutoff) break;
+			before = new Date(oldest - 1);
+		}
+	}
+	return found;
 }
 
-async function fetchRecentMessages(
-  channel: HistoryChannel,
-  cutoff: number,
-): Promise<Message[]> {
-  const messages = new Map<string, Message>();
-  let after = SnowflakeUtil.generate({ timestamp: cutoff }).toString();
-
-  while (true) {
-    const page = await channel.messages.fetch({
-      after,
-      limit: MESSAGE_PAGE_SIZE,
-      cache: false,
-    });
-    if (page.size === 0) break;
-
-    for (const message of page.values()) {
-      if (message.createdTimestamp >= cutoff) messages.set(message.id, message);
-    }
-
-    const newest = [...page.values()].reduce<Message | undefined>(
-      (current, message) =>
-        !current || message.createdTimestamp > current.createdTimestamp
-          ? message
-          : current,
-      undefined,
-    );
-    if (page.size < MESSAGE_PAGE_SIZE || !newest || newest.id === after) {
-      break;
-    }
-    after = newest.id;
-  }
-
-  return [...messages.values()].sort(
-    (left, right) => left.createdTimestamp - right.createdTimestamp,
-  );
-}
-
-function splitForDiscord(text: string): string[] {
-  const chunks: string[] = [];
-  for (let offset = 0; offset < text.length; offset += DISCORD_MESSAGE_LIMIT) {
-    chunks.push(text.slice(offset, offset + DISCORD_MESSAGE_LIMIT));
-  }
-  return chunks;
+async function messagesSince(channel: HistoryChannel, cutoff: number): Promise<Message[]> {
+	const messages = new Map<string, Message>();
+	let after = SnowflakeUtil.generate({ timestamp: cutoff }).toString();
+	for (;;) {
+		const page = await channel.messages.fetch({ after, limit: PAGE_SIZE, cache: false });
+		for (const message of page.values()) messages.set(message.id, message);
+		if (page.size < PAGE_SIZE) break;
+		const newest = [...page.keys()].reduce((a, b) => (BigInt(a) > BigInt(b) ? a : b));
+		after = newest;
+	}
+	return [...messages.values()].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
 }
