@@ -11,13 +11,13 @@ export const ThreadConversation = defineDocFamily<{ conversationId: number | nul
 });
 
 /** The Discord thread a conversation answers, read by delivery and by tools that act on the thread. */
-export const ThreadInfo = defineDoc<{ threadId: string; guildId: string; name: string }>({
+export const ThreadInfo = defineDoc<{ threadId: string; name: string }>({
 	kind: "grookie.thread-info",
 	version: 1,
 	scope: "conversation",
 	history: "latest",
 	fork: "initial",
-	initial: () => ({ threadId: "", guildId: "", name: "" }),
+	initial: () => ({ threadId: "", name: "" }),
 	checkpointWhen: () => true,
 });
 

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
@@ -7,18 +7,21 @@ import { after, before, test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { defineExtension, defineTool, type Extension } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { obj } from "@earendil-works/pi-schema";
 
-import type { ApprovalRequest, ChatPort, IncomingMessage } from "./chat.ts";
+import type { ChatPort, IncomingMessage } from "./chat.ts";
+import type { ThinkingLevel } from "./config.ts";
 import { Grookie } from "./grookie.ts";
-import { Plugins } from "./plugins/manager.ts";
 
 const quiet = { log: () => {}, warn: () => {}, error: () => {} };
 
 /** Discord as Grookie sees it: posts are dropped when their nonce was used, as Discord does with enforce_nonce. */
 class FakeChat implements ChatPort {
 	readonly sent: { threadId: string; content: string }[] = [];
-	readonly approvals: ApprovalRequest[] = [];
+	readonly left: string[] = [];
+	readonly typed: string[] = [];
 	readonly #nonces = new Set<string>();
 	down = false;
 
@@ -32,12 +35,11 @@ class FakeChat implements ChatPort {
 	forgetNonces(): void {
 		this.#nonces.clear();
 	}
-	async typing(): Promise<void> {}
-	async leave(): Promise<void> {}
-	async askApproval(_threadId: string, request: ApprovalRequest): Promise<void> {
-		if (this.#nonces.has(request.nonce)) return;
-		this.#nonces.add(request.nonce);
-		this.approvals.push(request);
+	async typing(threadId: string): Promise<void> {
+		this.typed.push(threadId);
+	}
+	async leave(threadId: string): Promise<void> {
+		this.left.push(threadId);
 	}
 }
 
@@ -49,7 +51,10 @@ after(async () => {
 	await rm(root, { recursive: true, force: true });
 });
 
-async function setup(name: string) {
+async function setup(
+	name: string,
+	opts: { thinkingLevels?: ThinkingLevel[]; defaultThinkingLevel?: ThinkingLevel; extensions?: Extension[] } = {},
+) {
 	const dir = join(root, name);
 	const dataDir = join(dir, "data");
 	const workspaceDir = join(dir, "workspace");
@@ -65,11 +70,11 @@ async function setup(name: string) {
 			models,
 			model: { provider: "faux", modelId: "faux-1" },
 			chat,
-			plugins: new Plugins({ dataDir, workspaceDir, chat, approvalTimeoutMs: 3_600_000, log: quiet }),
 			workspaceDir,
 			maxTurns: 10,
-			thinkingLevels: [],
-			defaultThinkingLevel: undefined,
+			thinkingLevels: opts.thinkingLevels ?? [],
+			defaultThinkingLevel: opts.defaultThinkingLevel,
+			extensions: opts.extensions,
 			log: quiet,
 		});
 	return { faux, chat, open, dataDir, workspaceDir };
@@ -78,7 +83,6 @@ async function setup(name: string) {
 function message(id: string, text: string): IncomingMessage {
 	return {
 		threadId: "thread-1",
-		guildId: "guild-1",
 		threadName: "Grookie: test",
 		messageId: id,
 		authorId: "user-1",
@@ -163,94 +167,41 @@ test("a failed run is reported in the thread once, and the next message still ru
 	await reopened.close();
 });
 
-test("a plugin request waits for an admin across a restart, then installs the approved skill", async () => {
-	const { faux, chat, open, dataDir, workspaceDir } = await setup("plugin");
-	const skillDir = join(workspaceDir, "release-notes");
+test("core tools leave the thread and adjust thinking level", async () => {
+	const { faux, chat, open } = await setup("tools", {
+		thinkingLevels: ["low", "high", "max"],
+		defaultThinkingLevel: "low",
+	});
+	faux.setResponses([
+		fauxAssistantMessage(fauxToolCall("set_thinking_level", { level: "high" }), { stopReason: "toolUse" }),
+		fauxAssistantMessage(fauxToolCall("leave_thread", {}), { stopReason: "toolUse" }),
+	]);
+	const grookie = await open();
+	await grookie.ingest(message("m1", "think hard then leave"));
+	await idle(grookie);
+	assert.deepEqual(chat.left, ["thread-1"]);
+	const { messages } = await (await grookie.conversationOf("thread-1"))!.context(BACKGROUND_CONTEXT);
+	const results = messages.filter((m) => m.role === "toolResult").map((m) => JSON.stringify(m));
+	assert.match(results[0]!, /Thinking level is now high/);
+	assert.match(results[1]!, /You left the thread/);
+	await grookie.close();
+});
+
+test("workspace skills and extensions hot-load via reload_plugins", async () => {
+	const { faux, chat, open, workspaceDir } = await setup("workspace-plugins");
+	const grookie = await open();
+
+	// Grookie writes a skill and an extension into workspace/.grookie/ and reloads live.
+	const skillDir = join(workspaceDir, ".grookie", "skills", "release-notes");
+	const extDir = join(workspaceDir, ".grookie", "extensions");
 	await mkdir(skillDir, { recursive: true });
+	await mkdir(extDir, { recursive: true });
 	await writeFile(
 		join(skillDir, "SKILL.md"),
 		"---\nname: release-notes\ndescription: Write release notes from git history.\n---\nRun git log.\n",
 	);
-	faux.setResponses([
-		fauxAssistantMessage(
-			fauxToolCall("request_plugin_install", {
-				name: "release-notes",
-				kind: "skill",
-				description: "Release notes from git history",
-				reason: "Ann asked for release notes",
-				source: "release-notes",
-			}),
-			{ stopReason: "toolUse" },
-		),
-		fauxAssistantMessage("Installed; I can write release notes now."),
-	]);
-
-	const first = await open();
-	await first.ingest(message("m1", "can you write release notes?"));
-	await until(() => chat.approvals.length === 1, "the approval request");
-	const request = chat.approvals[0]!;
-	assert.match(request.title, /Install skill plugin `release-notes`/);
-	assert.match(request.body, /sha256/);
-	await first.close();
-
-	// A restart while the request waits: nothing is asked again, and the decision still reaches it.
-	const second = await open();
-	assert.equal(await second.decide(request.taskId, true, "Philipp"), "delivered");
-	assert.equal(await second.decide(request.taskId, false, "Someone else"), "duplicate");
-	await idle(second);
-	await until(() => chat.sent.length === 1, "the final answer");
-	assert.equal(chat.approvals.length, 1);
-	assert.equal(chat.sent[0]!.content, "Installed; I can write release notes now.");
-
-	const manifest = JSON.parse(await readFile(join(dataDir, "plugins.json"), "utf8")) as { name: string; approvedBy: string }[];
-	assert.deepEqual(
-		manifest.map((record) => [record.name, record.approvedBy]),
-		[["release-notes", "Philipp"]],
-	);
-	const conversation = await second.conversationOf("thread-1");
-	const { messages } = await conversation!.context(BACKGROUND_CONTEXT);
-	const toolResult = messages.find((m) => m.role === "toolResult");
-	assert.match(JSON.stringify(toolResult), /Philipp approved\. Installed skill plugin release-notes/);
-	await second.close();
-
-	// The next process loads the installed skill into the prompt.
-	const third = await open();
-	faux.setResponses([fauxAssistantMessage("Using the skill.")]);
-	await third.ingest(message("m2", "go"));
-	await idle(third);
-	const after = await (await third.conversationOf("thread-1"))!.context(BACKGROUND_CONTEXT);
-	assert.match(JSON.stringify(after.messages), /release-notes: Write release notes from git history/);
-	await third.close();
-});
-
-test("a denied plugin request tells the model who denied it, and installs nothing", async () => {
-	const { faux, chat, open, dataDir, workspaceDir } = await setup("deny");
-	await mkdir(join(workspaceDir, "s"), { recursive: true });
-	await writeFile(join(workspaceDir, "s", "SKILL.md"), "---\nname: s\ndescription: d\n---\n");
-	faux.setResponses([
-		fauxAssistantMessage(
-			fauxToolCall("request_plugin_install", { name: "s", kind: "skill", description: "d", reason: "r", source: "s" }),
-			{ stopReason: "toolUse" },
-		),
-		fauxAssistantMessage("Understood, no plugin."),
-	]);
-	const grookie = await open();
-	await grookie.ingest(message("m1", "x"));
-	await until(() => chat.approvals.length === 1, "the approval request");
-	assert.equal(await grookie.decide(chat.approvals[0]!.taskId, false, "Admin"), "delivered");
-	await idle(grookie);
-	const { messages } = await (await grookie.conversationOf("thread-1"))!.context(BACKGROUND_CONTEXT);
-	assert.match(JSON.stringify(messages.find((m) => m.role === "toolResult")), /Admin denied the request/);
-	await assert.rejects(readFile(join(dataDir, "plugins.json"), "utf8"));
-	await grookie.close();
-});
-
-test("an extension Grookie wrote in its workspace becomes a tool once approved", async () => {
-	const { faux, chat, open, workspaceDir } = await setup("extension");
-	const pluginDir = join(workspaceDir, "dice");
-	await mkdir(pluginDir, { recursive: true });
 	await writeFile(
-		join(pluginDir, "index.ts"),
+		join(extDir, "dice.ts"),
 		`export default {
 	name: "dice",
 	tools: [{
@@ -262,52 +213,87 @@ test("an extension Grookie wrote in its workspace becomes a tool once approved",
 };
 `,
 	);
+
 	faux.setResponses([
-		fauxAssistantMessage(
-			fauxToolCall("request_plugin_install", {
-				name: "dice",
-				kind: "extension",
-				description: "Dice rolls",
-				reason: "people want dice",
-				source: "dice",
-			}),
-			{ stopReason: "toolUse" },
-		),
+		fauxAssistantMessage(fauxToolCall("reload_plugins", {}), { stopReason: "toolUse" }),
 		fauxAssistantMessage(fauxToolCall("roll_die", {}), { stopReason: "toolUse" }),
 		fauxAssistantMessage("You rolled a 4."),
 	]);
-	const grookie = await open();
-	await grookie.ingest(message("m1", "roll a die"));
-	await until(() => chat.approvals.length === 1, "the approval request");
-	await grookie.decide(chat.approvals[0]!.taskId, true, "Admin");
+	await grookie.ingest(message("m1", "reload and roll"));
 	await idle(grookie);
-	const { messages } = await (await grookie.conversationOf("thread-1"))!.context(BACKGROUND_CONTEXT);
-	const results = messages.filter((m) => m.role === "toolResult").map((m) => JSON.stringify(m));
-	assert.match(results[0]!, /Installed extension plugin dice/);
-	assert.match(results[1]!, /rolled a 4/);
 	await until(() => chat.sent.length === 1, "the answer");
+	assert.equal(chat.sent[0]!.content, "You rolled a 4.");
+
+	const { messages } = await (await grookie.conversationOf("thread-1"))!.context(BACKGROUND_CONTEXT);
+	const toolResults = messages.filter((m) => m.role === "toolResult").map((m) => JSON.stringify(m));
+	assert.match(toolResults[0]!, /Loaded 1 skill\(s\), 1 extension\/MCP plugin\(s\)/);
+	assert.match(toolResults[1]!, /rolled a 4/);
+	assert.match(JSON.stringify(messages), /release-notes: Write release notes from git history/);
 	await grookie.close();
 });
 
-test("files changed after the request are refused at install", async () => {
-	const { faux, chat, open, dataDir, workspaceDir } = await setup("tamper");
-	await mkdir(join(workspaceDir, "s"), { recursive: true });
-	await writeFile(join(workspaceDir, "s", "SKILL.md"), "---\nname: s\ndescription: d\n---\n");
+test("a broken extension on reload does not unload a working extension", async () => {
+	const { faux, chat, open, workspaceDir } = await setup("reload-preserve");
+	const extDir = join(workspaceDir, ".grookie", "extensions");
+	await mkdir(extDir, { recursive: true });
+	await writeFile(
+		join(extDir, "dice.ts"),
+		`export default {
+	name: "dice",
+	tools: [{
+		name: "roll_die",
+		description: "Roll a die",
+		parameters: { type: "object", properties: {} },
+		execute: async () => ({ output: [{ type: "text", text: "rolled a 6" }] }),
+	}],
+};
+`,
+	);
+	const grookie = await open();
+
+	// Break a second extension and edit dice.ts to throw on import; dice stays loaded with its working version.
+	await writeFile(join(extDir, "broken.ts"), "throw new Error('boom');\n");
+	await writeFile(join(extDir, "dice.ts"), "throw new Error('bad edit');\n");
+
 	faux.setResponses([
-		fauxAssistantMessage(
-			fauxToolCall("request_plugin_install", { name: "s", kind: "skill", description: "d", reason: "r", source: "s" }),
-			{ stopReason: "toolUse" },
-		),
-		fauxAssistantMessage("Done."),
+		fauxAssistantMessage(fauxToolCall("reload_plugins", {}), { stopReason: "toolUse" }),
+		fauxAssistantMessage(fauxToolCall("roll_die", {}), { stopReason: "toolUse" }),
+		fauxAssistantMessage("Still rolled a 6."),
+	]);
+	await grookie.ingest(message("m1", "reload and roll"));
+	await idle(grookie);
+	await until(() => chat.sent.length === 1, "the answer");
+	assert.equal(chat.sent[0]!.content, "Still rolled a 6.");
+
+	const { messages } = await (await grookie.conversationOf("thread-1"))!.context(BACKGROUND_CONTEXT);
+	const toolResults = messages.filter((m) => m.role === "toolResult").map((m) => JSON.stringify(m));
+	assert.match(toolResults[0]!, /! extension:broken:/);
+	assert.match(toolResults[0]!, /! extension:dice:/);
+	assert.match(toolResults[1]!, /rolled a 6/);
+	await grookie.close();
+});
+
+test("extra pi-durable extensions can be supplied statically", async () => {
+	const coin = defineExtension({
+		name: "coin",
+		tools: [
+			defineTool({
+				name: "flip_coin",
+				description: "Flip a coin",
+				parameters: obj({}),
+				execute: async () => ({ output: [{ type: "text", text: "heads" }] }),
+			}),
+		],
+	});
+	const { faux, chat, open } = await setup("static-extension", { extensions: [coin] });
+	faux.setResponses([
+		fauxAssistantMessage(fauxToolCall("flip_coin", {}), { stopReason: "toolUse" }),
+		fauxAssistantMessage("Heads."),
 	]);
 	const grookie = await open();
-	await grookie.ingest(message("m1", "x"));
-	await until(() => chat.approvals.length === 1, "the approval request");
-	await writeFile(join(workspaceDir, "s", "SKILL.md"), "---\nname: s\ndescription: something else entirely\n---\n");
-	await grookie.decide(chat.approvals[0]!.taskId, true, "Admin");
+	await grookie.ingest(message("m1", "flip"));
 	await idle(grookie);
-	const { messages } = await (await grookie.conversationOf("thread-1"))!.context(BACKGROUND_CONTEXT);
-	assert.match(JSON.stringify(messages.find((m) => m.role === "toolResult")), /files changed after the request was approved/);
-	await assert.rejects(readFile(join(dataDir, "plugins.json"), "utf8"));
+	await until(() => chat.sent.length === 1, "the answer");
+	assert.equal(chat.sent[0]!.content, "Heads.");
 	await grookie.close();
 });

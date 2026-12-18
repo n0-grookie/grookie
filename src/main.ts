@@ -7,7 +7,6 @@ import { loadConfig } from "./config.ts";
 import { DiscordBridge } from "./discord.ts";
 import { Grookie } from "./grookie.ts";
 import { createLocalModels } from "./model.ts";
-import { Plugins } from "./plugins/manager.ts";
 
 try {
 	process.loadEnvFile();
@@ -16,23 +15,18 @@ try {
 }
 
 const config = loadConfig();
+// Keep the bot token out of child shells, stdio MCP servers, and ${VAR} expansion.
+delete process.env.DISCORD_TOKEN;
 await mkdir(config.dataDir, { recursive: true });
 await mkdir(config.workspaceDir, { recursive: true });
 
 const { models, model } = createLocalModels(config.model);
 const discord = new DiscordBridge(config);
-const plugins = new Plugins({
-	dataDir: config.dataDir,
-	workspaceDir: config.workspaceDir,
-	chat: discord,
-	approvalTimeoutMs: config.approvalTimeoutMs,
-});
 const grookie = await Grookie.open({
 	storage: await openNodeSqliteStorage(join(config.dataDir, "grookie.sqlite")),
 	models,
 	model,
 	chat: discord,
-	plugins,
 	workspaceDir: config.workspaceDir,
 	maxTurns: config.maxTurns,
 	thinkingLevels: config.model.thinkingLevels,
@@ -44,7 +38,7 @@ grookie.harness.closed.then((end) => {
 		process.exit(1);
 	}
 });
-await discord.start(grookie);
+await discord.start((message) => grookie.ingest(message));
 
 let stopping = false;
 for (const signal of ["SIGINT", "SIGTERM"] as const) {

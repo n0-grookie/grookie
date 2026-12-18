@@ -1,8 +1,8 @@
 # Grookie
 
 Grookie is a Discord companion backed by a local model on the company Mac Studio. It is built on
-[Pi Durable](https://github.com/earendil-works/pi/tree/main/packages/durable): every conversation, model turn, tool
-call, and approval is committed to SQLite before anything is shown, so a crash or restart picks up where it stopped.
+[Pi Durable](https://github.com/earendil-works/pi/tree/main/packages/durable): every conversation, model turn, and tool
+call is committed to SQLite before anything is shown, so a crash or restart picks up where it stopped.
 
 ## What it does
 
@@ -10,7 +10,21 @@ call, and approval is committed to SQLite before anything is shown, so a crash o
   threads it is a member of. One thread is one durable conversation.
 - Has file and shell tools in its workspace directory (`read`, `write`, `edit`, `bash`).
 - Can raise its own thinking level for hard tasks (`set_thinking_level`) and leave threads (`leave_thread`).
-- Can extend itself with plugins, each approved by an admin in the thread (below).
+- Can extend itself by writing skills, extensions, or MCP server configs into `$GROOKIE_WORKSPACE/.grookie/` and
+  calling `reload_plugins`.
+
+## Self-extension
+
+Plugins live in `$GROOKIE_WORKSPACE/.grookie/` and are loaded at startup and whenever Grookie calls `reload_plugins`:
+
+- **Skills** (`.grookie/skills/<name>/SKILL.md`): Markdown files with YAML `name` and `description` front matter.
+  Listed in the system prompt; Grookie reads them with `read` when a task matches.
+- **Extensions** (`.grookie/extensions/<name>.ts` or `<name>/index.ts`): modules whose default export is a
+  `pi-durable` `Extension` (or a function returning one).
+- **MCP servers** (`.grookie/mcp.json`): maps server names (or `{ "mcpServers": { ... } }`) to stdio
+  (`{ "command": [...], "env"?: {...}, "cwd"?: "..." }`) or HTTP (`{ "url": "...", "headers"?: {...} }`) specs.
+  Use `${VAR}` in `env` or `headers` to reference environment variables. Servers with more than 8 tools are exposed
+  through `tool_search`.
 
 ## Reliability
 
@@ -22,32 +36,10 @@ call, and approval is committed to SQLite before anything is shown, so a crash o
 | Discord is down when the answer is ready | Delivery is an outbox: answers are posted in order, and a per-conversation cursor records what was posted. Unposted answers go out on the next pass or after a restart. |
 | A post went out but the cursor did not advance | The post is re-sent with the same nonce, which Discord drops for a few minutes; after a longer outage one message may repeat. |
 | A run fails (model error, turn limit, crash loop) | The thread gets one notice, and messages queued behind it still run (`afterFailedRun: "continue"`). |
-| A plugin request is waiting for an admin | It is a parked tool call holding no process; it survives restarts and expires after `GROOKIE_APPROVAL_TIMEOUT_HOURS`. |
-
-## Plugins
-
-Grookie proposes plugins with `request_plugin_install`; admins (members with a `GROOKIE_ADMIN_ROLE_IDS` role) approve
-or deny with buttons in the thread. Three kinds:
-
-- **skill**: a directory with a `SKILL.md` (or `skills/<name>/SKILL.md`) with `name` and `description` front matter.
-  Listed in the system prompt; Grookie reads the file when a task matches.
-- **mcp**: an MCP server, by command (`command`, `env`) or URL (`url`, `headers`). Write secrets as `${VAR}`; they are
-  read from Grookie's environment when connecting and never appear in the request.
-- **extension**: a pi-durable extension module whose default export is an extension (or a function returning one):
-  new tools, prompt sections, hooks.
-
-Skills and extensions come from `npm:<package>[@version]`, `git:<url>[#ref]`, or a directory (relative paths are in
-the workspace, so Grookie can write a plugin itself and ask for it). The request pins the source before anyone sees it:
-exact npm version and integrity, git commit, or a content hash of the directory. The admin approves that pin, and the
-install verifies it (a directory changed after the request is refused). npm installs run with `--ignore-scripts`. A
-plugin may not replace a tool Grookie already has.
-
-Installed plugins live in `$GROOKIE_DATA_DIR/plugins/` with a manifest in `plugins.json`, and load at startup. Removal
-goes through the same approval (`request_plugin_removal`).
 
 ## Running it
 
-Requires Node.js 22.19 or later (TypeScript runs directly through Node's type stripping; there is no build step).
+Requires Node.js 22.19 or later (TypeScript runs directly through Node's type stripping; there is no build step). `DISCORD_TOKEN` is removed from `process.env` after startup, though note that `bash` can still read `.env` on disk if it sits in a path readable by the Grookie OS user.
 
 ```sh
 npm install
@@ -71,13 +63,14 @@ npm run typecheck
 npm test
 ```
 
-Tests run the whole core (intake, delivery, failures, plugin approvals across restarts) against Pi's faux model and a
-fake chat, without Discord.
+Tests run the core (intake, delivery, failures, tools, workspace plugins, restarts) against Pi's faux model and a fake
+chat, without Discord.
 
 ## Layout
 
 - `src/grookie.ts`: the Harness, intake, delivery outbox, typing indicator, and core tools.
-- `src/discord.ts`: Discord intake, catch-up, posting, and approval buttons.
-- `src/plugins/`: plugin requests, approval flow, sources, skills, MCP.
+- `src/plugins.ts`: workspace skills, extensions, and MCP loader with `reload_plugins`.
+- `src/discord.ts`: Discord intake, catch-up, and posting.
 - `src/model.ts`: the local model as a pi-ai provider.
-- `src/state.ts`: Grookie's own durable documents (thread mapping, delivery cursor).
+- `src/state.ts`: Grookie's durable documents (thread mapping, delivery cursor).
+- `src/format.ts`: Discord message splitting, timestamps, and nonces.

@@ -24,9 +24,7 @@ export interface Config {
 	discordToken: string;
 	/** Members with one of these roles may talk to Grookie. */
 	allowedRoleIds: Set<string>;
-	/** Members with one of these roles may approve plugin installs and removals. */
-	adminRoleIds: Set<string>;
-	/** SQLite database, installed plugins, and their manifest. */
+	/** Directory holding the SQLite database. */
 	dataDir: string;
 	/** Working directory of Grookie's file and shell tools. */
 	workspaceDir: string;
@@ -34,8 +32,6 @@ export interface Config {
 	catchUpMs: number;
 	/** Tool rounds one run may take before it stops. */
 	maxTurns: number;
-	/** How long a plugin request waits for an admin decision. */
-	approvalTimeoutMs: number;
 	model: ModelConfig;
 }
 
@@ -53,12 +49,10 @@ export function loadConfig(env: Env = process.env): Config {
 	return {
 		discordToken: required(env, "DISCORD_TOKEN"),
 		allowedRoleIds: idSet(env, "GROOKIE_ALLOWED_ROLE_IDS"),
-		adminRoleIds: idSet(env, "GROOKIE_ADMIN_ROLE_IDS"),
 		dataDir: resolve(optional(env, "GROOKIE_DATA_DIR") ?? "state"),
 		workspaceDir: resolve(optional(env, "GROOKIE_WORKSPACE") ?? "workspace"),
 		catchUpMs: integer(env, "GROOKIE_CATCH_UP_MINUTES", 60) * 60_000,
 		maxTurns: integer(env, "GROOKIE_MAX_TURNS", 40),
-		approvalTimeoutMs: integer(env, "GROOKIE_APPROVAL_TIMEOUT_HOURS", 24) * 3_600_000,
 		model: {
 			baseUrl: required(env, "GROOKIE_MODEL_BASE_URL").replace(/\/+$/, ""),
 			id: required(env, "GROOKIE_MODEL"),
