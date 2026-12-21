@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { deliveryNonce, splitForDiscord, stripMention } from "./format.ts";
+import { deliveryNonce, formatForModel, splitForDiscord, stripMention } from "./format.ts";
 
 test("short text is one message", () => {
 	assert.deepEqual(splitForDiscord("hello"), ["hello"]);
@@ -39,6 +39,15 @@ test("text without breaks is cut hard", () => {
 
 test("mentions are removed", () => {
 	assert.equal(stripMention("<@123> hi  there <@!123>", "123"), "hi there");
+});
+
+test("model-facing events carry the message ID a reaction should target", () => {
+	const base = { authorName: "Ann", at: "2026-12-21 13:00 UTC", text: "hi", messageId: "m1" };
+	assert.equal(formatForModel(base), "[2026-12-21 13:00 UTC] Ann: hi\n[Discord message ID: m1]");
+	assert.equal(
+		formatForModel({ ...base, messageId: "reaction-event", reaction: { targetMessageId: "m1" } }),
+		"[2026-12-21 13:00 UTC] Ann: hi\n[Discord message ID: m1]",
+	);
 });
 
 test("nonces are stable, distinct, and fit Discord", () => {
