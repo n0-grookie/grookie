@@ -28,7 +28,6 @@ const grookie = await Grookie.open({
 	model,
 	chat: discord,
 	workspaceDir: config.workspaceDir,
-	maxTurns: config.maxTurns,
 	thinkingLevels: config.model.thinkingLevels,
 	defaultThinkingLevel: config.model.defaultThinkingLevel,
 });

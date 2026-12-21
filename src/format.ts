@@ -14,9 +14,16 @@ export function formatTimestamp(timestamp: number): string {
 	return `${new Date(timestamp).toISOString().slice(0, 16).replace("T", " ")} UTC`;
 }
 
-/** The user message the model sees for one Discord message. */
-export function formatForModel(message: { authorName: string; at: string; text: string }): string {
-	return `[${message.at}] ${message.authorName}: ${message.text}`;
+/** The user message the model sees for one Discord message or reaction notification. */
+export function formatForModel(message: {
+	authorName: string;
+	at: string;
+	text: string;
+	messageId: string;
+	reaction?: { targetMessageId: string };
+}): string {
+	const target = message.reaction?.targetMessageId ?? message.messageId;
+	return `[${message.at}] ${message.authorName}: ${message.text}\n[Discord message ID: ${target}]`;
 }
 
 /** A Discord nonce (at most 25 characters) that is the same every time one piece of one entry is posted. */

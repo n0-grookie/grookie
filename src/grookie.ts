@@ -23,7 +23,7 @@ import {
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
-import { obj, oneOf } from "@earendil-works/pi-schema";
+import { obj, oneOf, str } from "@earendil-works/pi-schema";
 
 import type { ChatPort, IncomingMessage } from "./chat.ts";
 import type { ThinkingLevel } from "./config.ts";
@@ -45,7 +45,6 @@ export interface GrookieOptions {
 	model: ModelRef;
 	chat: ChatPort;
 	workspaceDir: string;
-	maxTurns: number;
 	thinkingLevels: readonly ThinkingLevel[];
 	defaultThinkingLevel: ThinkingLevel | undefined;
 	extensions?: readonly Extension[];
@@ -55,7 +54,9 @@ export interface GrookieOptions {
 const PERSONA = `You are Grookie, a calm and useful companion in the company Discord.
 You answer messages in Discord threads. Each user message starts with its time and the author's display name.
 Several people may talk in one thread; address them by name when it helps. Write your replies as plain messages,
-without a timestamp or name in front.
+without a timestamp or name in front. Not every message or reaction needs an answer: when an event is directed at
+someone else or needs no response, call stay_silent instead of writing a reply. Use react_to_message for an emoji
+response; it ends the run, so include any text you want posted in that same assistant message.
 Use your tools when they help answer or complete a task. Never claim to have done something or checked a source you
 could not. Keep answers suitable for a shared thread: concise, clear, and considerate. Discord renders Markdown.`;
 
@@ -133,6 +134,7 @@ export class Grookie {
 			authorName: message.authorName,
 			at: formatTimestamp(message.createdAt),
 			text: message.text,
+			...(message.reaction === undefined ? {} : { reaction: message.reaction }),
 		};
 		await conversation.submit(
 			{
@@ -240,17 +242,21 @@ export class Grookie {
 		}
 	}
 
-	/** The thread's conversation; created with its mapping and thread info in one commit on the first message. */
+	/** The thread's conversation; created on the first message, with any stored turn limit cleared on every open. */
 	async #findOrCreate(message: IncomingMessage): Promise<Conversation> {
 		const id = await this.harness.commit(async (tx) => {
 			const mapping = await tx.doc(ThreadConversation, message.threadId, null);
-			if (mapping.conversationId !== null) return mapping.conversationId as ConversationId;
+			if (mapping.conversationId !== null) {
+				const existing = mapping.conversationId as ConversationId;
+				await configure(tx, existing, { maxTurns: null });
+				return existing;
+			}
 			const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
 			const level = this.#options.defaultThinkingLevel;
 			await configure(tx, created.id, {
 				model: this.#options.model,
 				cwd: this.#options.workspaceDir,
-				maxTurns: this.#options.maxTurns,
+				maxTurns: null,
 				...(level === undefined ? {} : { thinkingLevel: level }),
 			});
 			const info = await tx.doc(ThreadInfo, created.id);
@@ -382,6 +388,7 @@ export class Grookie {
 function deliverableText(message: AssistantMessage | undefined): string {
 	if (message === undefined) return "";
 	if (message.stopReason === "aborted" || message.stopReason === "error") return "";
+	if (message.content.some((block) => block.type === "toolCall" && block.name === "stay_silent")) return "";
 	return message.content
 		.flatMap((block) => (block.type === "text" ? [block.text] : []))
 		.join("")
@@ -391,6 +398,31 @@ function deliverableText(message: AssistantMessage | undefined): string {
 function coreExtension(options: GrookieOptions): Extension {
 	const levels = options.thinkingLevels;
 	const tools: ToolRegistration[] = [
+		defineTool({
+			name: "react_to_message",
+			description:
+				"Add an emoji reaction to the Discord message ID shown in the triggering event and end the run. Call it by itself; include any reply text in the same assistant message, since no text means no Discord post.",
+			parameters: obj({ emoji: str({ minLength: 1, maxLength: 128 }), messageId: str({ minLength: 1 }) }),
+			execute: async (args, api, callContext) => {
+				const info = await api.snapshot(ThreadInfo, api.conversationId, callContext);
+				if (info === undefined || info.threadId === "") throw new Error("This conversation has no Discord thread");
+				await options.chat.react(info.threadId, args.messageId, args.emoji);
+				return {
+					output: [{ type: "text", text: `Reacted with ${args.emoji} to message ${args.messageId}.` }],
+					control: { terminate: true },
+				};
+			},
+		}),
+		defineTool({
+			name: "stay_silent",
+			description:
+				"End the run without posting a Discord message. Call it by itself when the latest message or reaction is directed at someone else or needs no response; never use it to avoid an ordinary answer.",
+			parameters: obj({}),
+			execute: async () => ({
+				output: [{ type: "text", text: "Staying silent; no Discord message posted." }],
+				control: { terminate: true },
+			}),
+		}),
 		defineTool({
 			name: "leave_thread",
 			description:

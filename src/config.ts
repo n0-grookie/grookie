@@ -37,8 +37,6 @@ export interface Config {
 	workspaceDir: string;
 	/** How far back to look for messages missed while disconnected. */
 	catchUpMs: number;
-	/** Tool rounds one run may take before it stops. */
-	maxTurns: number;
 	model: ModelConfig;
 	/** Opt-in: undefined unless GROOKIE_LEAD_CHANNEL_ID is set. */
 	leadIntake?: LeadIntakeConfig;
@@ -61,7 +59,6 @@ export function loadConfig(env: Env = process.env): Config {
 		dataDir: resolve(optional(env, "GROOKIE_DATA_DIR") ?? "state"),
 		workspaceDir: resolve(optional(env, "GROOKIE_WORKSPACE") ?? "workspace"),
 		catchUpMs: integer(env, "GROOKIE_CATCH_UP_MINUTES", 60) * 60_000,
-		maxTurns: integer(env, "GROOKIE_MAX_TURNS", 40),
 		model: {
 			baseUrl: required(env, "GROOKIE_MODEL_BASE_URL").replace(/\/+$/, ""),
 			id: required(env, "GROOKIE_MODEL"),

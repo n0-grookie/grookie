@@ -73,6 +73,7 @@ export class DiscordBridge implements ChatPort {
 	readonly #config: Config;
 	readonly #log: Log;
 	readonly #inFlightLeads = new Set<string>();
+	readonly #inFlightReactions = new Set<string>();
 	#onMessage: ((message: IncomingMessage) => Promise<void>) | undefined;
 	#leadStore: LeadIntakeStore | undefined;
 	#catchUp: Promise<void> | undefined;
@@ -134,6 +135,19 @@ export class DiscordBridge implements ChatPort {
 		await (await this.#thread(threadId)).sendTyping();
 	}
 
+	async react(threadId: string, messageId: string, emoji: string): Promise<void> {
+		const thread = await this.#thread(threadId);
+		let message: Message;
+		try {
+			message = await thread.messages.fetch(messageId);
+		} catch (error) {
+			const parent = thread.parent;
+			if (parent === null || !("messages" in parent)) throw error;
+			message = await parent.messages.fetch(messageId);
+		}
+		await message.react(emoji);
+	}
+
 	async leave(threadId: string): Promise<void> {
 		await (await this.#thread(threadId)).leave();
 	}
@@ -155,12 +169,22 @@ export class DiscordBridge implements ChatPort {
 		rawReaction: MessageReaction | PartialMessageReaction,
 		reactor: User | PartialUser,
 	): Promise<void> {
-		const lead = this.#config.leadIntake;
 		const me = this.client.user;
-		if (this.#stopping || lead === undefined || me === null || this.#onMessage === undefined) return;
-		if (reactor.bot) return;
-		if (matchLeadReaction(rawReaction.emoji, lead) === undefined) return;
+		if (this.#stopping || me === null || this.#onMessage === undefined || reactor.bot || reactor.id === me.id) return;
+		const lead = this.#config.leadIntake;
+		if (lead !== undefined && matchLeadReaction(rawReaction.emoji, lead) !== undefined) {
+			await this.#considerLeadReaction(rawReaction, reactor, lead, me.id);
+			return;
+		}
+		await this.#considerAgentReaction(rawReaction, reactor, me.id);
+	}
 
+	async #considerLeadReaction(
+		rawReaction: MessageReaction | PartialMessageReaction,
+		reactor: User | PartialUser,
+		lead: LeadIntakeConfig,
+		botId: string,
+	): Promise<void> {
 		const messageId = rawReaction.message.id;
 		if (this.#inFlightLeads.has(messageId)) return;
 		if (this.#leadStore !== undefined && (await this.#leadStore.hasLeadIntake(messageId))) return;
@@ -176,9 +200,44 @@ export class DiscordBridge implements ChatPort {
 				return;
 			}
 
-			await this.#startLeadIntake(message, member.displayName, lead, emojiDisplay(rawReaction.emoji), me.id);
+			await this.#startLeadIntake(message, member.displayName, lead, emojiDisplay(rawReaction.emoji), botId);
 		} finally {
 			this.#inFlightLeads.delete(messageId);
+		}
+	}
+
+	async #considerAgentReaction(
+		rawReaction: MessageReaction | PartialMessageReaction,
+		reactor: User | PartialUser,
+		botId: string,
+	): Promise<void> {
+		const emojiKey = rawReaction.emoji.id ?? rawReaction.emoji.name ?? "unknown";
+		const eventId = `reaction:${rawReaction.message.id}:${reactor.id}:${emojiKey}`;
+		if (this.#inFlightReactions.has(eventId)) return;
+		this.#inFlightReactions.add(eventId);
+		try {
+			const message = await rawReaction.message.fetch();
+			if (message.guild === null || !isReactionCandidate(message, botId, await inJoinedThread(message))) return;
+			const member = await message.guild.members.fetch(reactor.id).catch(() => null);
+			if (member === null || member.user.bot || !hasRole(member, this.#config.allowedRoleIds)) {
+				this.#log.log(`Ignoring reaction on ${message.id} from ${reactor.id}: bot or no allowed role`);
+				return;
+			}
+
+			const thread = await this.#ensureThread(message, botId);
+			const target = await toIncoming(message, thread, botId);
+			const emoji = emojiDisplay(rawReaction.emoji);
+			await this.#onMessage!({
+				...target,
+				messageId: eventId,
+				authorId: reactor.id,
+				authorName: member.displayName,
+				createdAt: Date.now(),
+				text: `(${emoji} reaction on ${target.authorName}'s message)\n${target.text}`,
+				reaction: { targetMessageId: message.id, emoji },
+			});
+		} finally {
+			this.#inFlightReactions.delete(eventId);
 		}
 	}
 
@@ -347,9 +406,18 @@ async function toIncoming(message: Message, thread: ThreadChannel, botId: string
 async function isCandidate(message: Message, botId: string, cutoff: number): Promise<boolean> {
 	if (message.author.bot || message.guild === null || message.createdTimestamp < cutoff) return false;
 	if (message.mentions.users.has(botId)) return true;
+	return inJoinedThread(message);
+}
+
+async function inJoinedThread(message: Message): Promise<boolean> {
 	if (!message.channel.isThread()) return false;
 	const me = message.channel.members.me ?? (await message.channel.members.fetchMe().catch(() => null));
 	return me !== null;
+}
+
+/** Reactions on Grookie's messages anywhere, or on human messages in a thread Grookie joined. */
+export function isReactionCandidate(message: Pick<Message, "author">, botId: string, joinedThread: boolean): boolean {
+	return message.author.id === botId || (!message.author.bot && joinedThread);
 }
 
 function leadSourceOf(message: Message, reactorName: string): LeadSource {

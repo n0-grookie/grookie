@@ -51,6 +51,7 @@ export type DiscordMessageData = {
 	authorName: string;
 	at: string;
 	text: string;
+	reaction?: { targetMessageId: string; emoji: string };
 };
 
 /** How a Discord message shows in the transcript; the model sees the formatted text as the user message. */

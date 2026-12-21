@@ -22,6 +22,7 @@ class FakeChat implements ChatPort {
 	readonly sent: { threadId: string; content: string }[] = [];
 	readonly left: string[] = [];
 	readonly typed: string[] = [];
+	readonly reactions: { threadId: string; messageId: string; emoji: string }[] = [];
 	readonly #nonces = new Set<string>();
 	down = false;
 
@@ -37,6 +38,9 @@ class FakeChat implements ChatPort {
 	}
 	async typing(threadId: string): Promise<void> {
 		this.typed.push(threadId);
+	}
+	async react(threadId: string, messageId: string, emoji: string): Promise<void> {
+		this.reactions.push({ threadId, messageId, emoji });
 	}
 	async leave(threadId: string): Promise<void> {
 		this.left.push(threadId);
@@ -71,7 +75,6 @@ async function setup(
 			model: { provider: "faux", modelId: "faux-1" },
 			chat,
 			workspaceDir,
-			maxTurns: 10,
 			thinkingLevels: opts.thinkingLevels ?? [],
 			defaultThinkingLevel: opts.defaultThinkingLevel,
 			extensions: opts.extensions,
@@ -114,6 +117,23 @@ test("a message seen twice is answered once, and the answer is posted once", asy
 	await until(() => chat.sent.length === 1, "the answer");
 	await new Promise((resolve) => setTimeout(resolve, 100));
 	assert.deepEqual(chat.sent, [{ threadId: "thread-1", content: "Hello Ann." }]);
+	await grookie.close();
+});
+
+test("opening a thread clears a stored turn limit", async () => {
+	const { faux, open } = await setup("unlimited-turns");
+	faux.setResponses([fauxAssistantMessage("One."), fauxAssistantMessage("Two.")]);
+	const grookie = await open();
+	await grookie.ingest(message("m1", "one"));
+	await idle(grookie);
+	const conversation = (await grookie.conversationOf("thread-1"))!;
+	assert.equal((await conversation.agent(BACKGROUND_CONTEXT)).maxTurns, undefined);
+
+	await conversation.configure({ maxTurns: 1 }, BACKGROUND_CONTEXT);
+	assert.equal((await conversation.agent(BACKGROUND_CONTEXT)).maxTurns, 1);
+	await grookie.ingest(message("m2", "two"));
+	await idle(grookie);
+	assert.equal((await conversation.agent(BACKGROUND_CONTEXT)).maxTurns, undefined);
 	await grookie.close();
 });
 
@@ -184,6 +204,51 @@ test("core tools leave the thread and adjust thinking level", async () => {
 	const results = messages.filter((m) => m.role === "toolResult").map((m) => JSON.stringify(m));
 	assert.match(results[0]!, /Thinking level is now high/);
 	assert.match(results[1]!, /You left the thread/);
+	await grookie.close();
+});
+
+test("agent can react or stay silent without a Discord post", async () => {
+	const { faux, chat, open } = await setup("silent-interactions");
+	faux.setResponses([
+		fauxAssistantMessage(fauxToolCall("react_to_message", { emoji: "👍", messageId: "m1" }), { stopReason: "toolUse" }),
+		fauxAssistantMessage(
+			[{ type: "text", text: "This draft must not be posted." }, fauxToolCall("stay_silent", {})],
+			{ stopReason: "toolUse" },
+		),
+		fauxAssistantMessage("Should never be used."),
+	]);
+	const grookie = await open();
+	await grookie.ingest({
+		...message("reaction:m1:user-1:👍", "(👍 reaction on Ann's message)\nhi"),
+		reaction: { targetMessageId: "m1", emoji: "👍" },
+	});
+	await idle(grookie);
+	assert.deepEqual(chat.reactions, [{ threadId: "thread-1", messageId: "m1", emoji: "👍" }]);
+
+	await grookie.ingest(message("m2", "Ann: side conversation"));
+	await idle(grookie);
+	await new Promise((resolve) => setTimeout(resolve, 100));
+	assert.deepEqual(chat.sent, []);
+	assert.equal(chat.reactions.length, 1);
+	await grookie.close();
+});
+
+test("a reaction can accompany assistant text in the same message", async () => {
+	const { faux, chat, open } = await setup("reaction-with-text");
+	faux.setResponses([
+		fauxAssistantMessage(
+			[{ type: "text", text: "Thanks, Ann." }, fauxToolCall("react_to_message", { emoji: "🎉", messageId: "m1" })],
+			{ stopReason: "toolUse" },
+		),
+		fauxAssistantMessage("Should never be used."),
+	]);
+	const grookie = await open();
+	await grookie.ingest(message("m1", "hi"));
+	await idle(grookie);
+	await until(() => chat.sent.length === 1, "the text accompanying the reaction");
+	await new Promise((resolve) => setTimeout(resolve, 100));
+	assert.deepEqual(chat.sent, [{ threadId: "thread-1", content: "Thanks, Ann." }]);
+	assert.deepEqual(chat.reactions, [{ threadId: "thread-1", messageId: "m1", emoji: "🎉" }]);
 	await grookie.close();
 });
 

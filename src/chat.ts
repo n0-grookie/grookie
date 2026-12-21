@@ -4,6 +4,8 @@ export interface ChatPort {
 	send(threadId: string, content: string, nonce: string): Promise<void>;
 	/** Show the typing indicator for about ten seconds. */
 	typing(threadId: string): Promise<void>;
+	/** Add an emoji reaction to a message in the thread or its parent channel. */
+	react(threadId: string, messageId: string, emoji: string): Promise<void>;
 	/** Stop receiving the thread's messages unless mentioned again. */
 	leave(threadId: string): Promise<void>;
 }
@@ -18,4 +20,6 @@ export interface IncomingMessage {
 	/** Creation time, in milliseconds. */
 	createdAt: number;
 	text: string;
+	/** Present when this input is a notification about a reaction. */
+	reaction?: { targetMessageId: string; emoji: string };
 }
