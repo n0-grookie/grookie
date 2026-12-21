@@ -71,7 +71,6 @@ async function setup(
 			model: { provider: "faux", modelId: "faux-1" },
 			chat,
 			workspaceDir,
-			maxTurns: 10,
 			thinkingLevels: opts.thinkingLevels ?? [],
 			defaultThinkingLevel: opts.defaultThinkingLevel,
 			extensions: opts.extensions,
@@ -114,6 +113,23 @@ test("a message seen twice is answered once, and the answer is posted once", asy
 	await until(() => chat.sent.length === 1, "the answer");
 	await new Promise((resolve) => setTimeout(resolve, 100));
 	assert.deepEqual(chat.sent, [{ threadId: "thread-1", content: "Hello Ann." }]);
+	await grookie.close();
+});
+
+test("opening a thread clears a stored turn limit", async () => {
+	const { faux, open } = await setup("unlimited-turns");
+	faux.setResponses([fauxAssistantMessage("One."), fauxAssistantMessage("Two.")]);
+	const grookie = await open();
+	await grookie.ingest(message("m1", "one"));
+	await idle(grookie);
+	const conversation = (await grookie.conversationOf("thread-1"))!;
+	assert.equal((await conversation.agent(BACKGROUND_CONTEXT)).maxTurns, undefined);
+
+	await conversation.configure({ maxTurns: 1 }, BACKGROUND_CONTEXT);
+	assert.equal((await conversation.agent(BACKGROUND_CONTEXT)).maxTurns, 1);
+	await grookie.ingest(message("m2", "two"));
+	await idle(grookie);
+	assert.equal((await conversation.agent(BACKGROUND_CONTEXT)).maxTurns, undefined);
 	await grookie.close();
 });
 

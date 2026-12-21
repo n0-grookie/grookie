@@ -45,7 +45,6 @@ export interface GrookieOptions {
 	model: ModelRef;
 	chat: ChatPort;
 	workspaceDir: string;
-	maxTurns: number;
 	thinkingLevels: readonly ThinkingLevel[];
 	defaultThinkingLevel: ThinkingLevel | undefined;
 	extensions?: readonly Extension[];
@@ -240,17 +239,21 @@ export class Grookie {
 		}
 	}
 
-	/** The thread's conversation; created with its mapping and thread info in one commit on the first message. */
+	/** The thread's conversation; created on the first message, with any stored turn limit cleared on every open. */
 	async #findOrCreate(message: IncomingMessage): Promise<Conversation> {
 		const id = await this.harness.commit(async (tx) => {
 			const mapping = await tx.doc(ThreadConversation, message.threadId, null);
-			if (mapping.conversationId !== null) return mapping.conversationId as ConversationId;
+			if (mapping.conversationId !== null) {
+				const existing = mapping.conversationId as ConversationId;
+				await configure(tx, existing, { maxTurns: null });
+				return existing;
+			}
 			const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
 			const level = this.#options.defaultThinkingLevel;
 			await configure(tx, created.id, {
 				model: this.#options.model,
 				cwd: this.#options.workspaceDir,
-				maxTurns: this.#options.maxTurns,
+				maxTurns: null,
 				...(level === undefined ? {} : { thinkingLevel: level }),
 			});
 			const info = await tx.doc(ThreadInfo, created.id);
