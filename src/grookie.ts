@@ -109,6 +109,8 @@ export class Grookie {
 				env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? options.workspaceDir }),
 				identity: { attribution: null },
 				settings: {
+					// Place every waiting Discord steer at the next boundary, not one per turn.
+					steeringMode: "all",
 					retry: { maxRetries: 3 },
 					// A failed run must not strand the messages queued behind it.
 					afterFailedRun: "continue",
@@ -137,6 +139,8 @@ export class Grookie {
 				type: "input",
 				content: formatForModel(data),
 				requestId: `discord:${message.messageId}`,
+				whenBusy: "steer",
+				onAbort: "keep",
 				entry: { kind: DiscordMessageEntry.kind, data },
 			},
 			context,
