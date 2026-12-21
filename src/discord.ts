@@ -2,6 +2,7 @@ import {
 	type AnyThreadChannel,
 	ChannelType,
 	Client,
+	type ClientOptions,
 	Events,
 	ForumChannel,
 	GatewayIntentBits,
@@ -10,16 +11,31 @@ import {
 	type GuildMember,
 	MediaChannel,
 	type Message,
+	type MessageReaction,
 	NewsChannel,
+	type PartialMessageReaction,
+	type PartialUser,
+	Partials,
 	PermissionFlagsBits,
 	SnowflakeUtil,
 	TextChannel,
+	type ThreadAutoArchiveDuration,
 	type ThreadChannel,
+	type User,
 } from "discord.js";
 
 import type { ChatPort, IncomingMessage } from "./chat.ts";
 import type { Config } from "./config.ts";
 import { formatTimestamp, stripMention } from "./format.ts";
+import {
+	emojiDisplay,
+	leadPointer,
+	leadSeedTurn,
+	leadThreadName,
+	matchLeadReaction,
+	type LeadIntakeConfig,
+	type LeadSource,
+} from "./leads.ts";
 
 const PAGE_SIZE = 100;
 const READ_HISTORY = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory] as const;
@@ -28,18 +44,39 @@ type HistoryChannel = TextChannel | NewsChannel | AnyThreadChannel;
 type ThreadParent = TextChannel | NewsChannel | ForumChannel | MediaChannel;
 type Log = Pick<Console, "log" | "warn" | "error">;
 
+export interface LeadIntakeStore {
+	hasLeadIntake(messageId: string): Promise<boolean>;
+	markLeadIntake(messageId: string, threadId: string): Promise<void>;
+}
+
 /**
- * Discord side of Grookie: turns messages from allowed members into submissions and posts what Grookie says.
- * Holds no state of its own; everything durable is in the Harness.
+ * `partials` is what makes a lead flag on an old message arrive at all: discord.js
+ * drops MESSAGE_REACTION_ADD silently when the message is not cached and no Message
+ * partial is configured. `#considerReaction` fetches whatever arrives partial.
+ */
+export const CLIENT_OPTIONS: ClientOptions = {
+	intents: [
+		GatewayIntentBits.Guilds,
+		GatewayIntentBits.GuildMessages,
+		GatewayIntentBits.MessageContent,
+		GatewayIntentBits.GuildMessageReactions,
+	],
+	partials: [Partials.Message, Partials.Reaction, Partials.User],
+};
+
+/**
+ * Discord side of Grookie: turns messages (and lead-flag reactions) from allowed members into
+ * submissions and posts what Grookie says. Holds no durable state of its own.
  */
 export class DiscordBridge implements ChatPort {
-	readonly client = new Client({
-		intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
-	});
+	readonly client = new Client(CLIENT_OPTIONS);
 	readonly #config: Config;
 	readonly #log: Log;
+	readonly #inFlightLeads = new Set<string>();
 	#onMessage: ((message: IncomingMessage) => Promise<void>) | undefined;
+	#leadStore: LeadIntakeStore | undefined;
 	#catchUp: Promise<void> | undefined;
+	#stopping = false;
 
 	constructor(config: Config, log: Log = console) {
 		this.#config = config;
@@ -47,10 +84,21 @@ export class DiscordBridge implements ChatPort {
 	}
 
 	/** Connect and start handling events. Every (re)identify scans recent messages for ones missed while away. */
-	async start(onMessage: (message: IncomingMessage) => Promise<void>): Promise<void> {
+	async start(
+		onMessage: (message: IncomingMessage) => Promise<void>,
+		leadStore?: LeadIntakeStore,
+	): Promise<void> {
 		this.#onMessage = onMessage;
+		this.#leadStore = leadStore;
 		this.client.on(Events.ShardReady, () => {
-			this.#log.log(`Discord ready as ${this.client.user?.tag}`);
+			this.#log.log(
+				`ready pid=${process.pid} model=${this.#config.model.id} user=${this.client.user?.tag ?? "unknown"} ts=${new Date().toISOString()}`,
+			);
+			const lead = this.#config.leadIntake;
+			if (lead) {
+				const triggers = lead.reactions.map((r) => r.display).join(" ");
+				this.#log.log(`Lead intake armed: ${triggers} in channel ${lead.channelId}`);
+			}
 			this.#catchUp ??= this.#scanRecent()
 				.catch((error: unknown) => this.#log.error("Catch-up failed:", error))
 				.finally(() => {
@@ -62,10 +110,16 @@ export class DiscordBridge implements ChatPort {
 				this.#log.error(`Failed to handle message ${message.id}:`, error),
 			);
 		});
+		this.client.on(Events.MessageReactionAdd, (reaction, user) => {
+			void this.#considerReaction(reaction, user).catch((error: unknown) =>
+				this.#log.error(`Failed to handle reaction on ${reaction.message.id}:`, error),
+			);
+		});
 		await this.client.login(this.#config.discordToken);
 	}
 
 	async stop(): Promise<void> {
+		this.#stopping = true;
 		await this.client.destroy();
 	}
 
@@ -88,7 +142,7 @@ export class DiscordBridge implements ChatPort {
 
 	async #consider(message: Message, cutoff: number): Promise<void> {
 		const me = this.client.user;
-		if (me === null || this.#onMessage === undefined) return;
+		if (this.#stopping || me === null || this.#onMessage === undefined) return;
 		if (!(await isCandidate(message, me.id, cutoff))) return;
 		const member = await memberOf(message);
 		if (member === null || !hasRole(member, this.#config.allowedRoleIds)) return;
@@ -97,7 +151,79 @@ export class DiscordBridge implements ChatPort {
 		await this.#onMessage(await toIncoming(message, thread, me.id));
 	}
 
-	async #ensureThread(message: Message, botId: string): Promise<ThreadChannel> {
+	async #considerReaction(
+		rawReaction: MessageReaction | PartialMessageReaction,
+		reactor: User | PartialUser,
+	): Promise<void> {
+		const lead = this.#config.leadIntake;
+		const me = this.client.user;
+		if (this.#stopping || lead === undefined || me === null || this.#onMessage === undefined) return;
+		if (reactor.bot) return;
+		if (matchLeadReaction(rawReaction.emoji, lead) === undefined) return;
+
+		const messageId = rawReaction.message.id;
+		if (this.#inFlightLeads.has(messageId)) return;
+		if (this.#leadStore !== undefined && (await this.#leadStore.hasLeadIntake(messageId))) return;
+
+		this.#inFlightLeads.add(messageId);
+		try {
+			const message = await rawReaction.message.fetch();
+			if (message.author.bot || message.guild === null) return;
+
+			const member = await message.guild.members.fetch(reactor.id).catch(() => null);
+			if (member === null || !hasRole(member, this.#config.allowedRoleIds)) {
+				this.#log.log(`Ignoring lead-flag reaction on ${messageId} from ${reactor.id}: no allowed role`);
+				return;
+			}
+
+			await this.#startLeadIntake(message, member.displayName, lead, emojiDisplay(rawReaction.emoji), me.id);
+		} finally {
+			this.#inFlightLeads.delete(messageId);
+		}
+	}
+
+	async #startLeadIntake(
+		message: Message,
+		reactorName: string,
+		lead: LeadIntakeConfig,
+		emoji: string,
+		botId: string,
+	): Promise<void> {
+		const source = leadSourceOf(message, reactorName);
+		const anchor = isInChannel(message, lead.channelId)
+			? message
+			: await this.#postLeadPointer(source, lead, emoji);
+		const thread = await this.#ensureThread(anchor, botId, {
+			name: leadThreadName(source),
+			autoArchive: autoArchiveFor(anchor),
+		});
+		// Recorded before submitting: re-reacting must never open a second thread.
+		await this.#leadStore?.markLeadIntake(message.id, thread.id);
+		await this.#onMessage!({
+			threadId: thread.id,
+			threadName: thread.name,
+			messageId: `lead-intake:${message.id}`,
+			authorId: botId,
+			authorName: "lead-intake",
+			createdAt: Date.now(),
+			text: leadSeedTurn(source, threadUrlOf(thread), lead.scriptPath, emoji),
+		});
+		this.#log.log(`Started lead intake for Discord message ${message.id} in thread ${thread.id}`);
+	}
+
+	async #postLeadPointer(source: LeadSource, lead: LeadIntakeConfig, emoji: string): Promise<Message> {
+		const channel = await this.client.channels.fetch(lead.channelId);
+		if (channel === null || !channel.isTextBased() || !("send" in channel)) {
+			throw new Error(`Lead intake channel ${lead.channelId} is not a channel Grookie can post in`);
+		}
+		return channel.send(leadPointer(source, emoji));
+	}
+
+	async #ensureThread(
+		message: Message,
+		botId: string,
+		options?: { name: string; autoArchive: ThreadAutoArchiveDuration },
+	): Promise<ThreadChannel> {
 		if (message.channel.isThread()) return joinThread(message.channel);
 		if (message.hasThread) {
 			const thread =
@@ -106,7 +232,14 @@ export class DiscordBridge implements ChatPort {
 			if (thread !== null) return joinThread(thread);
 		}
 		if (message.channel.type !== ChannelType.GuildText && message.channel.type !== ChannelType.GuildAnnouncement) {
-			throw new Error("Grookie mentions must be in a text channel or a thread");
+			throw new Error("Grookie threads must be created in a text or announcement channel");
+		}
+		if (options !== undefined) {
+			return message.startThread({
+				name: options.name.slice(0, 100),
+				autoArchiveDuration: options.autoArchive,
+				reason: "Lead intake for a flagged message",
+			});
 		}
 		const title = stripMention(message.content, botId).replace(/\s+/g, " ");
 		return message.startThread({
@@ -121,6 +254,7 @@ export class DiscordBridge implements ChatPort {
 		const cutoff = Date.now() - this.#config.catchUpMs;
 		let inaccessible = 0;
 		for (const guild of this.client.guilds.cache.values()) {
+			if (this.#stopping) return;
 			inaccessible += await this.#scanGuild(guild, cutoff);
 		}
 		this.#log.log(`Catch-up done${inaccessible > 0 ? ` (${inaccessible} channels not readable)` : ""}`);
@@ -156,6 +290,7 @@ export class DiscordBridge implements ChatPort {
 			}
 		}
 		for (const channel of history.values()) {
+			if (this.#stopping) return inaccessible;
 			let messages: Message[];
 			try {
 				messages = await messagesSince(channel, cutoff);
@@ -204,18 +339,49 @@ async function toIncoming(message: Message, thread: ThreadChannel, botId: string
 		authorId: message.author.id,
 		authorName: message.member?.displayName ?? message.author.displayName,
 		createdAt: message.createdTimestamp,
-		text: text === "" ? "(mentioned you without a message)" : text,
+		text: text.trim() || "(empty message)",
 	};
 }
 
-/** A message Grookie should answer: a mention, or any message in a thread Grookie is a member of. */
+/** A message Grookie should answer: recent, from a person in a guild, mentioning Grookie or in a thread Grookie joined. */
 async function isCandidate(message: Message, botId: string, cutoff: number): Promise<boolean> {
 	if (message.author.bot || message.guild === null || message.createdTimestamp < cutoff) return false;
-	if (message.system) return false;
 	if (message.mentions.users.has(botId)) return true;
 	if (!message.channel.isThread()) return false;
 	const me = message.channel.members.me ?? (await message.channel.members.fetchMe().catch(() => null));
 	return me !== null;
+}
+
+function leadSourceOf(message: Message, reactorName: string): LeadSource {
+	const channel = message.channel;
+	const threadParent = channel.isThread() ? channel.parent : null;
+	const channelName = threadParent ? threadParent.name : ("name" in channel ? channel.name : null) ?? channel.id;
+	return {
+		authorName: message.member?.displayName ?? message.author.displayName,
+		timestamp: formatTimestamp(message.createdTimestamp),
+		content: message.content,
+		url: message.url,
+		channelName,
+		reactorNames: [reactorName],
+		attachmentCount: message.attachments.size,
+	};
+}
+
+function isInChannel(message: Message, channelId: string): boolean {
+	return message.channel.id === channelId || (message.channel.isThread() && message.channel.parentId === channelId);
+}
+
+function autoArchiveFor(message: Message): ThreadAutoArchiveDuration {
+	const channel = message.channel;
+	if (channel.isTextBased() && "defaultAutoArchiveDuration" in channel) {
+		const configured = channel.defaultAutoArchiveDuration;
+		if (configured !== null && configured !== undefined) return configured;
+	}
+	return 1440;
+}
+
+function threadUrlOf(thread: ThreadChannel): string {
+	return `https://discord.com/channels/${thread.guildId}/${thread.id}`;
 }
 
 async function memberOf(message: Message): Promise<GuildMember | null> {

@@ -38,7 +38,10 @@ grookie.harness.closed.then((end) => {
 		process.exit(1);
 	}
 });
-await discord.start((message) => grookie.ingest(message));
+await discord.start((message) => grookie.ingest(message), {
+	hasLeadIntake: (messageId) => grookie.hasLeadIntake(messageId),
+	markLeadIntake: (messageId, threadId) => grookie.markLeadIntake(messageId, threadId),
+});
 
 let stopping = false;
 for (const signal of ["SIGINT", "SIGTERM"] as const) {

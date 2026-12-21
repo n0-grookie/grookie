@@ -297,3 +297,17 @@ test("extra pi-durable extensions can be supplied statically", async () => {
 	assert.equal(chat.sent[0]!.content, "Heads.");
 	await grookie.close();
 });
+
+test("lead intake markers persist across restarts", async () => {
+	const { open } = await setup("lead-intake");
+	const first = await open();
+	assert.equal(await first.hasLeadIntake("msg-123"), false);
+	await first.markLeadIntake("msg-123", "thread-999");
+	assert.equal(await first.hasLeadIntake("msg-123"), true);
+	await first.close();
+
+	const second = await open();
+	assert.equal(await second.hasLeadIntake("msg-123"), true);
+	assert.equal(await second.hasLeadIntake("msg-other"), false);
+	await second.close();
+});

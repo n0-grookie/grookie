@@ -5,3 +5,4 @@ node_modules/
 state/
 workspace/
 *.log
+deploy/llama.env.local

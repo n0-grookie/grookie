@@ -29,7 +29,7 @@ import type { ChatPort, IncomingMessage } from "./chat.ts";
 import type { ThinkingLevel } from "./config.ts";
 import { deliveryNonce, formatForModel, formatTimestamp, splitForDiscord } from "./format.ts";
 import { WorkspacePlugins } from "./plugins.ts";
-import { Delivery, DiscordMessageEntry, ThreadConversation, ThreadInfo } from "./state.ts";
+import { Delivery, DiscordMessageEntry, LeadIntake, ThreadConversation, ThreadInfo } from "./state.ts";
 
 const context = BACKGROUND_CONTEXT;
 const TYPING_INTERVAL_MS = 8_000;
@@ -148,6 +148,20 @@ export class Grookie {
 		const mapping = await this.harness.snapshot(ThreadConversation, threadId, context);
 		if (mapping?.conversationId == null) return undefined;
 		return this.harness.conversation(mapping.conversationId as ConversationId, context);
+	}
+
+	/** Whether a lead-intake thread has already been started for this flagged Discord message. */
+	async hasLeadIntake(messageId: string): Promise<boolean> {
+		const record = await this.harness.snapshot(LeadIntake, messageId, context);
+		return record?.threadId != null;
+	}
+
+	/** Record a started lead-intake thread so re-reacting never opens a second one. */
+	async markLeadIntake(messageId: string, threadId: string): Promise<void> {
+		await this.harness.commit(async (tx) => {
+			const record = await tx.doc(LeadIntake, messageId, null);
+			record.threadId = threadId;
+		}, context);
 	}
 
 	async close(): Promise<void> {

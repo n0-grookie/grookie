@@ -12,6 +12,9 @@ call is committed to SQLite before anything is shown, so a crash or restart pick
 - Can raise its own thinking level for hard tasks (`set_thinking_level`) and leave threads (`leave_thread`).
 - Can extend itself by writing skills, extensions, or MCP server configs into `$GROOKIE_WORKSPACE/.grookie/` and
   calling `reload_plugins`.
+- Optional lead intake: when `GROOKIE_LEAD_CHANNEL_ID` is set, reacting with `:grookie:` (configurable via
+  `GROOKIE_LEAD_REACTION_EMOJIS`) on a message opens an intake thread and prompts Grookie to record the lead via
+  `scripts/lead-add.py` (`norm-cli records`).
 
 ## Self-extension
 

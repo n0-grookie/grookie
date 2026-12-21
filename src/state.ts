@@ -35,6 +35,16 @@ export const Delivery = defineDoc<{ through: number; failureNotified: number }>(
 	checkpointWhen: () => true,
 });
 
+/** Lead intake threads already started, keyed by the flagged Discord message ID. Never pruned. */
+export const LeadIntake = defineDocFamily<{ threadId: string | null }, null>({
+	kind: "grookie.lead-intake",
+	version: 1,
+	scope: "session",
+	family: true,
+	initial: () => ({ threadId: null }),
+	checkpointWhen: () => true,
+});
+
 export type DiscordMessageData = {
 	messageId: string;
 	authorId: string;

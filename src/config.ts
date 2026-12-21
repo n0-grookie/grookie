@@ -1,5 +1,12 @@
 import { resolve } from "node:path";
 
+import {
+	DEFAULT_LEAD_REACTION,
+	DEFAULT_SCRIPT_PATH,
+	parseLeadReactions,
+	type LeadIntakeConfig,
+} from "./leads.ts";
+
 export const THINKING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 
@@ -33,6 +40,8 @@ export interface Config {
 	/** Tool rounds one run may take before it stops. */
 	maxTurns: number;
 	model: ModelConfig;
+	/** Opt-in: undefined unless GROOKIE_LEAD_CHANNEL_ID is set. */
+	leadIntake?: LeadIntakeConfig;
 }
 
 type Env = Record<string, string | undefined>;
@@ -63,6 +72,22 @@ export function loadConfig(env: Env = process.env): Config {
 			thinkingLevels,
 			defaultThinkingLevel,
 			thinkingFormat: thinkingFormat(optional(env, "GROOKIE_THINKING_FORMAT") ?? "openai"),
+		},
+		...leadIntakeConfig(env),
+	};
+}
+
+function leadIntakeConfig(env: Env): { leadIntake: LeadIntakeConfig } | Record<string, never> {
+	const channelId = optional(env, "GROOKIE_LEAD_CHANNEL_ID");
+	if (channelId === undefined) return {};
+	const configured = [optional(env, "GROOKIE_LEAD_REACTION_EMOJI"), optional(env, "GROOKIE_LEAD_REACTION_EMOJIS")]
+		.filter((v): v is string => v !== undefined)
+		.join(",");
+	return {
+		leadIntake: {
+			channelId,
+			reactions: parseLeadReactions(configured || DEFAULT_LEAD_REACTION),
+			scriptPath: optional(env, "GROOKIE_LEAD_SCRIPT") ?? DEFAULT_SCRIPT_PATH,
 		},
 	};
 }
