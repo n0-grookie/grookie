@@ -154,10 +154,14 @@ test("an answer committed while Discord was down is posted after a restart", asy
 	const { faux, chat, open } = await setup("outbox");
 	faux.setResponses([
 		fauxAssistantMessage(
-			fauxToolCall("set_response_options", { replyPing: true, suppressEmbeds: true }),
+			fauxToolCall("reply_to_message", {
+				messageId: "m1",
+				content: "Answer one.",
+				replyPing: true,
+				suppressEmbeds: true,
+			}),
 			{ stopReason: "toolUse" },
 		),
-		fauxAssistantMessage("Answer one."),
 	]);
 	chat.down = true;
 	const first = await open();
@@ -188,16 +192,27 @@ test("an answer committed while Discord was down is posted after a restart", asy
 	await second.close();
 });
 
-test("response options apply once and unspecified options default to false", async () => {
+test("reply calls carry explicit options and plain responses use defaults", async () => {
 	const { faux, chat, open } = await setup("response-options");
 	faux.setResponses([
 		fauxAssistantMessage(
-			fauxToolCall("set_response_options", { replyPing: true, suppressEmbeds: true }),
+			fauxToolCall("reply_to_message", {
+				messageId: "m1",
+				content: "One.",
+				replyPing: true,
+				suppressEmbeds: true,
+			}),
 			{ stopReason: "toolUse" },
 		),
-		fauxAssistantMessage("One."),
-		fauxAssistantMessage(fauxToolCall("set_response_options", { suppressEmbeds: true }), { stopReason: "toolUse" }),
-		fauxAssistantMessage("Two."),
+		fauxAssistantMessage(
+			fauxToolCall("reply_to_message", {
+				messageId: "m2",
+				content: "Two.",
+				replyPing: false,
+				suppressEmbeds: true,
+			}),
+			{ stopReason: "toolUse" },
+		),
 		fauxAssistantMessage("Three."),
 	]);
 	const grookie = await open();

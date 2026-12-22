@@ -23,9 +23,9 @@ import {
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
-import { bool, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { bool, obj, oneOf, str } from "@earendil-works/pi-schema";
 
-import type { ChatPort, IncomingMessage } from "./chat.ts";
+import type { ChatPort, IncomingMessage, SendOptions } from "./chat.ts";
 import type { ThinkingLevel } from "./config.ts";
 import { deliveryNonce, formatForModel, formatTimestamp, splitForDiscord } from "./format.ts";
 import { WorkspacePlugins } from "./plugins.ts";
@@ -56,7 +56,8 @@ You answer messages in Discord threads. Each user message starts with its time a
 Several people may talk in one thread; address them by name when it helps. Write your replies as plain messages,
 without a timestamp or name in front. Not every message or reaction needs an answer: when an event is directed at
 someone else or needs no response, call stay_silent instead of writing a reply. Use react_to_message for an emoji
-response; it ends the run, so include any text you want posted in that same assistant message.
+response; it ends the run, so include any text you want posted in that same assistant message. When you need explicit
+control over reply pings or link previews, use reply_to_message with all fields in one call.
 Use your tools when they help answer or complete a task. Never claim to have done something or checked a source you
 could not. Keep answers suitable for a shared thread: concise, clear, and considerate. Discord renders Markdown.`;
 
@@ -309,22 +310,16 @@ export class Grookie {
 		const failureNotified = delivery?.failureNotified ?? 0;
 		let replyToMessageId = delivery?.replyToMessageId ?? undefined;
 
-		const advance = (to: number, consumeOptions = false) =>
+		const advance = (to: number) =>
 			conversation.commit(async (tx) => {
 				const doc = await tx.doc(Delivery, conversationId);
 				if (to > doc.through) doc.through = to;
 				doc.replyToMessageId = replyToMessageId ?? null;
-				if (consumeOptions) {
-					doc.replyPing = false;
-					doc.suppressEmbeds = false;
-				}
 			}, context);
-		const send = async (content: string, nonce: string) => {
-			const current = await this.harness.snapshot(Delivery, conversationId, context);
+		const send = async (content: string, nonce: string, options: SendOptions = {}) => {
 			await this.#chat.send(threadId, content, nonce, {
-				...(replyToMessageId === undefined ? {} : { replyToMessageId }),
-				replyPing: current?.replyPing ?? false,
-				suppressEmbeds: current?.suppressEmbeds ?? false,
+				...(options.replyToMessageId === undefined && replyToMessageId !== undefined ? { replyToMessageId } : {}),
+				...options,
 			});
 		};
 
@@ -345,17 +340,29 @@ export class Grookie {
 					await advance(passed);
 					continue;
 				}
-				const text = AssistantEntry.is(entry) ? deliverableText(entry.model?.[0] as AssistantMessage) : "";
+				const assistant = AssistantEntry.is(entry) ? (entry.model?.[0] as AssistantMessage) : undefined;
+				const reply = replyRequest(assistant);
+				const text = reply?.content ?? (assistant === undefined ? "" : deliverableText(assistant));
 				if (text === "") {
 					// Nothing to post; recorded with the next post or at the end of the page.
 					passed = entry.id;
 					continue;
 				}
 				for (const [index, chunk] of splitForDiscord(text).entries()) {
-					await send(chunk, deliveryNonce(entry.id, index));
+					await send(
+						chunk,
+						deliveryNonce(entry.id, index),
+						reply === undefined
+							? {}
+							: {
+									replyToMessageId: reply.messageId,
+									replyPing: reply.replyPing,
+									suppressEmbeds: reply.suppressEmbeds,
+								},
+					);
 				}
 				passed = entry.id;
-				await advance(passed, true);
+				await advance(passed);
 			}
 			if (passed > through) await advance(passed);
 			cursor = page.next;
@@ -367,10 +374,7 @@ export class Grookie {
 		const detail = failure.detail === undefined ? "" : `: ${failure.detail.slice(0, 300)}`;
 		await send(`I couldn't finish that (${failure.reason}${detail}). Please try again.`, deliveryNonce(failure.taskId, -1));
 		await conversation.commit(async (tx) => {
-			const doc = await tx.doc(Delivery, conversationId);
-			doc.failureNotified = failure.taskId;
-			doc.replyPing = false;
-			doc.suppressEmbeds = false;
+			(await tx.doc(Delivery, conversationId)).failureNotified = failure.taskId;
 		}, context);
 	}
 
@@ -404,6 +408,25 @@ export class Grookie {
 	}
 }
 
+type ReplyRequest = { messageId: string; content: string; replyPing: boolean; suppressEmbeds: boolean };
+
+/** A complete reply_to_message call carried by a durable assistant entry. */
+function replyRequest(message: AssistantMessage | undefined): ReplyRequest | undefined {
+	if (message === undefined || message.stopReason === "aborted" || message.stopReason === "error") return undefined;
+	const call = message.content.find((block) => block.type === "toolCall" && block.name === "reply_to_message");
+	if (call?.type !== "toolCall") return undefined;
+	const { messageId, content, replyPing, suppressEmbeds } = call.arguments;
+	if (
+		typeof messageId !== "string" ||
+		typeof content !== "string" ||
+		typeof replyPing !== "boolean" ||
+		typeof suppressEmbeds !== "boolean"
+	) {
+		return undefined;
+	}
+	return { messageId, content, replyPing, suppressEmbeds };
+}
+
 /** Text of an assistant message worth posting: complete responses only, never a cut-off or failed attempt. */
 function deliverableText(message: AssistantMessage | undefined): string {
 	if (message === undefined) return "";
@@ -419,24 +442,19 @@ function coreExtension(options: GrookieOptions): Extension {
 	const levels = options.thinkingLevels;
 	const tools: ToolRegistration[] = [
 		defineTool({
-			name: "set_response_options",
+			name: "reply_to_message",
 			description:
-				"Set reply-ping and link-preview options for the next Discord message sent by this conversation. Call immediately before your answer, without answer text in the tool-call message. Unspecified options default to false; options remain until a message is sent.",
-			parameters: obj({ replyPing: opt(bool()), suppressEmbeds: opt(bool()) }),
-			execute: async (args, api, callContext) => {
-				const replyPing = args.replyPing ?? false;
-				const suppressEmbeds = args.suppressEmbeds ?? false;
-				await api.commit(async (tx) => {
-					const doc = await tx.doc(Delivery, api.conversationId);
-					doc.replyPing = replyPing;
-					doc.suppressEmbeds = suppressEmbeds;
-				}, callContext);
-				return {
-					output: [
-						{ type: "text", text: `Next Discord message options: replyPing=${replyPing}, suppressEmbeds=${suppressEmbeds}.` },
-					],
-				};
-			},
+				"Queue a Discord reply with explicit notification and link-preview choices and end the run. All fields are required so the choices are visible in the call. Call it by itself and do not duplicate the content in assistant text.",
+			parameters: obj({
+				messageId: str({ minLength: 1 }),
+				content: str({ minLength: 1 }),
+				replyPing: bool(),
+				suppressEmbeds: bool(),
+			}),
+			execute: async () => ({
+				output: [{ type: "text", text: "Reply queued for durable delivery." }],
+				control: { terminate: true },
+			}),
 		}),
 		defineTool({
 			name: "react_to_message",
