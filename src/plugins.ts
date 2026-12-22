@@ -24,8 +24,7 @@ interface Skill {
 }
 
 type McpServerSpec =
-	| { command: string[]; env?: Record<string, string>; cwd?: string }
-	| { url: string; headers?: Record<string, string> };
+	{ command: string[]; env?: Record<string, string>; cwd?: string } | { url: string; headers?: Record<string, string> };
 
 interface LoadedItem {
 	label: string;

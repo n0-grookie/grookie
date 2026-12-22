@@ -204,10 +204,9 @@ test("agent can react or stay silent without a Discord post", async () => {
 	const { faux, chat, open } = await setup("silent-interactions");
 	faux.setResponses([
 		fauxAssistantMessage(fauxToolCall("react_to_message", { emoji: "👍", messageId: "m1" }), { stopReason: "toolUse" }),
-		fauxAssistantMessage(
-			[{ type: "text", text: "This draft must not be posted." }, fauxToolCall("stay_silent", {})],
-			{ stopReason: "toolUse" },
-		),
+		fauxAssistantMessage([{ type: "text", text: "This draft must not be posted." }, fauxToolCall("stay_silent", {})], {
+			stopReason: "toolUse",
+		}),
 		fauxAssistantMessage("Should never be used."),
 	]);
 	const grookie = await open();
@@ -358,7 +357,7 @@ test("code mode reads history on demand without host globals or history turns", 
 			fauxToolCall("codemode", {
 				code: [
 					"const messages = await tools.thread.messages();",
-					"return `${messages.length}|${messages.map((message) => message.id).join(\",\")}|${messages[0].text}|${typeof process}|${typeof require}|${typeof fetch}`;",
+					'return `${messages.length}|${messages.map((message) => message.id).join(",")}|${messages[0].text}|${typeof process}|${typeof require}|${typeof fetch}`;',
 				].join("\n"),
 			}),
 			{ stopReason: "toolUse" },
@@ -381,9 +380,7 @@ test("code mode reads history on demand without host globals or history turns", 
 	assert.equal(users.length, 1, "history must not become extra user turns");
 	assert.match(JSON.stringify(users[0]), /\[msgm1 Ann\]: hi/);
 	const results = messages.filter((message) => message.role === "toolResult").map((message) => JSON.stringify(message));
-	assert.ok(
-		results.some((text) => text.includes("2|msgold-1,msgold-2|older one|undefined|undefined|undefined")),
-	);
+	assert.ok(results.some((text) => text.includes("2|msgold-1,msgold-2|older one|undefined|undefined|undefined")));
 	await second.close();
 });
 
