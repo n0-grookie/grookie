@@ -126,9 +126,15 @@ export class DiscordBridge implements ChatPort {
 
 	// ─── ChatPort ────────────────────────────────────────────────────────────
 
-	async send(threadId: string, content: string, nonce: string): Promise<void> {
+	async send(threadId: string, content: string, nonce: string, replyToMessageId?: string): Promise<void> {
 		const thread = await this.#thread(threadId);
-		await thread.send({ content, nonce, enforceNonce: true, allowedMentions: { parse: [] } });
+		await thread.send({
+			content,
+			nonce,
+			enforceNonce: true,
+			allowedMentions: { parse: [], repliedUser: false },
+			...(replyToMessageId === undefined ? {} : { reply: { messageReference: replyToMessageId, failIfNotExists: false } }),
+		});
 	}
 
 	async typing(threadId: string): Promise<void> {
@@ -399,6 +405,7 @@ async function toIncoming(message: Message, thread: ThreadChannel, botId: string
 		authorName: message.member?.displayName ?? message.author.displayName,
 		createdAt: message.createdTimestamp,
 		text: text.trim() || "(empty message)",
+		replyToMessageId: message.id,
 	};
 }
 

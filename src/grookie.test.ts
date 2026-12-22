@@ -14,6 +14,7 @@ import { obj } from "@earendil-works/pi-schema";
 import type { ChatPort, IncomingMessage } from "./chat.ts";
 import type { ThinkingLevel } from "./config.ts";
 import { Grookie } from "./grookie.ts";
+import { Delivery } from "./state.ts";
 
 const quiet = { log: () => {}, warn: () => {}, error: () => {} };
 
@@ -23,14 +24,16 @@ class FakeChat implements ChatPort {
 	readonly left: string[] = [];
 	readonly typed: string[] = [];
 	readonly reactions: { threadId: string; messageId: string; emoji: string }[] = [];
+	readonly replies: { threadId: string; messageId: string; content: string }[] = [];
 	readonly #nonces = new Set<string>();
 	down = false;
 
-	async send(threadId: string, content: string, nonce: string): Promise<void> {
+	async send(threadId: string, content: string, nonce: string, replyToMessageId?: string): Promise<void> {
 		if (this.down) throw new Error("Discord is down");
 		if (this.#nonces.has(nonce)) return;
 		this.#nonces.add(nonce);
 		this.sent.push({ threadId, content });
+		if (replyToMessageId !== undefined) this.replies.push({ threadId, messageId: replyToMessageId, content });
 	}
 	/** Discord only remembers nonces for a few minutes; a long outage forgets them. */
 	forgetNonces(): void {
@@ -92,6 +95,7 @@ function message(id: string, text: string): IncomingMessage {
 		authorName: "Ann",
 		createdAt: Date.UTC(2026, 11, 18, 12, 0),
 		text,
+		replyToMessageId: id,
 	};
 }
 
@@ -117,6 +121,7 @@ test("a message seen twice is answered once, and the answer is posted once", asy
 	await until(() => chat.sent.length === 1, "the answer");
 	await new Promise((resolve) => setTimeout(resolve, 100));
 	assert.deepEqual(chat.sent, [{ threadId: "thread-1", content: "Hello Ann." }]);
+	assert.deepEqual(chat.replies, [{ threadId: "thread-1", messageId: "m1", content: "Hello Ann." }]);
 	await grookie.close();
 });
 
@@ -144,12 +149,19 @@ test("an answer committed while Discord was down is posted after a restart", asy
 	const first = await open();
 	await first.ingest(message("m1", "question"));
 	await idle(first);
+	const conversation = (await first.conversationOf("thread-1"))!;
+	await until(
+		async () =>
+			(await first.harness.snapshot(Delivery, conversation.id, BACKGROUND_CONTEXT))?.replyToMessageId === "m1",
+		"the reply-target checkpoint",
+	);
 	await first.close();
 	assert.equal(chat.sent.length, 0);
 
 	chat.down = false;
 	const second = await open();
 	await until(() => chat.sent.length === 1, "the delivery after restart");
+	assert.deepEqual(chat.replies, [{ threadId: "thread-1", messageId: "m1", content: "Answer one." }]);
 	// Seen again in catch-up after the restart: no second run, no second post.
 	await second.ingest(message("m1", "question"));
 	await idle(second);
@@ -220,6 +232,7 @@ test("agent can react or stay silent without a Discord post", async () => {
 	const grookie = await open();
 	await grookie.ingest({
 		...message("reaction:m1:user-1:👍", "(👍 reaction on Ann's message)\nhi"),
+		replyToMessageId: "m1",
 		reaction: { targetMessageId: "m1", emoji: "👍" },
 	});
 	await idle(grookie);
@@ -249,6 +262,20 @@ test("a reaction can accompany assistant text in the same message", async () => 
 	await new Promise((resolve) => setTimeout(resolve, 100));
 	assert.deepEqual(chat.sent, [{ threadId: "thread-1", content: "Thanks, Ann." }]);
 	assert.deepEqual(chat.reactions, [{ threadId: "thread-1", messageId: "m1", emoji: "🎉" }]);
+	assert.deepEqual(chat.replies, [{ threadId: "thread-1", messageId: "m1", content: "Thanks, Ann." }]);
+	await grookie.close();
+});
+
+test("synthetic inputs are posted without a reply target", async () => {
+	const { faux, chat, open } = await setup("synthetic-reply");
+	faux.setResponses([fauxAssistantMessage("Lead answer.")]);
+	const grookie = await open();
+	const synthetic = message("lead-intake:m1", "seed");
+	delete synthetic.replyToMessageId;
+	await grookie.ingest(synthetic);
+	await idle(grookie);
+	await until(() => chat.sent.length === 1, "the synthetic answer");
+	assert.deepEqual(chat.replies, []);
 	await grookie.close();
 });
 

@@ -1,7 +1,7 @@
 /** What Grookie needs from the chat service. Discord implements it; tests use a fake. */
 export interface ChatPort {
 	/** Post a message. The same nonce must not post twice (Discord enforces this for a few minutes). */
-	send(threadId: string, content: string, nonce: string): Promise<void>;
+	send(threadId: string, content: string, nonce: string, replyToMessageId?: string): Promise<void>;
 	/** Show the typing indicator for about ten seconds. */
 	typing(threadId: string): Promise<void>;
 	/** Add an emoji reaction to a message in the thread or its parent channel. */
@@ -20,6 +20,8 @@ export interface IncomingMessage {
 	/** Creation time, in milliseconds. */
 	createdAt: number;
 	text: string;
+	/** Discord message an answer should reply to; absent for synthetic inputs. */
+	replyToMessageId?: string;
 	/** Present when this input is a notification about a reaction. */
 	reaction?: { targetMessageId: string; emoji: string };
 }

@@ -20,9 +20,10 @@ export function formatForModel(message: {
 	at: string;
 	text: string;
 	messageId: string;
+	replyToMessageId?: string;
 	reaction?: { targetMessageId: string };
 }): string {
-	const target = message.reaction?.targetMessageId ?? message.messageId;
+	const target = message.replyToMessageId ?? message.reaction?.targetMessageId ?? message.messageId;
 	return `[${message.at}] ${message.authorName}: ${message.text}\n[Discord message ID: ${target}]`;
 }
 

@@ -134,6 +134,7 @@ export class Grookie {
 			authorName: message.authorName,
 			at: formatTimestamp(message.createdAt),
 			text: message.text,
+			...(message.replyToMessageId === undefined ? {} : { replyToMessageId: message.replyToMessageId }),
 			...(message.reaction === undefined ? {} : { reaction: message.reaction }),
 		};
 		await conversation.submit(
@@ -306,11 +307,13 @@ export class Grookie {
 		const delivery = await this.harness.snapshot(Delivery, conversationId, context);
 		const through = delivery?.through ?? 0;
 		const failureNotified = delivery?.failureNotified ?? 0;
+		let replyToMessageId = delivery?.replyToMessageId ?? undefined;
 
 		const advance = (to: number) =>
 			conversation.commit(async (tx) => {
 				const doc = await tx.doc(Delivery, conversationId);
 				if (to > doc.through) doc.through = to;
+				doc.replyToMessageId = replyToMessageId ?? null;
 			}, context);
 
 		let cursor: Cursor | undefined;
@@ -324,6 +327,12 @@ export class Grookie {
 			);
 			for (const entry of page.items) {
 				if (this.#closed) return;
+				if (DiscordMessageEntry.is(entry)) {
+					replyToMessageId = entry.data.replyToMessageId;
+					passed = entry.id;
+					await advance(passed);
+					continue;
+				}
 				const text = AssistantEntry.is(entry) ? deliverableText(entry.model?.[0] as AssistantMessage) : "";
 				if (text === "") {
 					// Nothing to post; recorded with the next post or at the end of the page.
@@ -331,7 +340,7 @@ export class Grookie {
 					continue;
 				}
 				for (const [index, chunk] of splitForDiscord(text).entries()) {
-					await this.#chat.send(threadId, chunk, deliveryNonce(entry.id, index));
+					await this.#chat.send(threadId, chunk, deliveryNonce(entry.id, index), replyToMessageId);
 				}
 				passed = entry.id;
 				await advance(passed);
@@ -348,6 +357,7 @@ export class Grookie {
 			threadId,
 			`I couldn't finish that (${failure.reason}${detail}). Please try again.`,
 			deliveryNonce(failure.taskId, -1),
+			replyToMessageId,
 		);
 		await conversation.commit(async (tx) => {
 			(await tx.doc(Delivery, conversationId)).failureNotified = failure.taskId;
