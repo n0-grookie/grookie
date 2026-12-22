@@ -393,7 +393,7 @@ test("code mode reads history on demand without host globals or history turns", 
 	await first.close();
 
 	const second = await open();
-	await new Promise((resolve) => setTimeout(resolve, 100));
+	await idle(second);
 	assert.deepEqual(chat.listCalls, ["thread-1"], "opening must not fetch history");
 	assert.equal(chat.sent.length, 1);
 	const { messages } = await (await second.conversationOf("thread-1"))!.context(BACKGROUND_CONTEXT);
