@@ -1,11 +1,6 @@
 import { resolve } from "node:path";
 
-import {
-	DEFAULT_LEAD_REACTION,
-	DEFAULT_SCRIPT_PATH,
-	parseLeadReactions,
-	type LeadIntakeConfig,
-} from "./leads.ts";
+import { DEFAULT_LEAD_REACTION, DEFAULT_SCRIPT_PATH, parseLeadReactions, type LeadIntakeConfig } from "./leads.ts";
 
 export const THINKING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
@@ -43,11 +38,17 @@ export interface Config {
 type Env = Record<string, string | undefined>;
 
 export function loadConfig(env: Env = process.env): Config {
-	const thinkingLevels = list(env, "GROOKIE_THINKING_LEVELS").map((level) => thinkingLevel(level, "GROOKIE_THINKING_LEVELS"));
+	const thinkingLevels = list(env, "GROOKIE_THINKING_LEVELS").map((level) =>
+		thinkingLevel(level, "GROOKIE_THINKING_LEVELS"),
+	);
 	const defaultLevel = optional(env, "GROOKIE_THINKING_LEVEL");
 	const defaultThinkingLevel =
 		defaultLevel === undefined ? thinkingLevels[0] : thinkingLevel(defaultLevel, "GROOKIE_THINKING_LEVEL");
-	if (defaultThinkingLevel !== undefined && thinkingLevels.length > 0 && !thinkingLevels.includes(defaultThinkingLevel)) {
+	if (
+		defaultThinkingLevel !== undefined &&
+		thinkingLevels.length > 0 &&
+		!thinkingLevels.includes(defaultThinkingLevel)
+	) {
 		throw new Error("GROOKIE_THINKING_LEVEL must be one of GROOKIE_THINKING_LEVELS");
 	}
 
@@ -114,7 +115,8 @@ function integer(env: Env, name: string, fallback: number): number {
 	const value = optional(env, name);
 	if (value === undefined) return fallback;
 	const parsed = Number(value);
-	if (!Number.isSafeInteger(parsed) || parsed <= 0) throw new Error(`${name} must be a positive integer (got ${value})`);
+	if (!Number.isSafeInteger(parsed) || parsed <= 0)
+		throw new Error(`${name} must be a positive integer (got ${value})`);
 	return parsed;
 }
 

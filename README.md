@@ -32,13 +32,13 @@ Plugins live in `$GROOKIE_WORKSPACE/.grookie/` and are loaded at startup and whe
 
 ## Reliability
 
-| Situation | What happens |
-|---|---|
-| The same message arrives more than once | Submitted with `discord:<message id>` as the request ID: answered once. |
-| The process dies mid-answer | `harness.resume()` continues the run. A model request cut off is retried; a non-replay-safe tool call (like `bash`) reports `interrupted` to the model instead of running twice. |
-| Discord is down when the answer is ready | Delivery is an outbox: answers are posted in order, and a per-conversation cursor records what was posted. Unposted answers go out on the next pass or after a restart. |
-| A post went out but the cursor did not advance | The post is re-sent with the same nonce, which Discord drops for a few minutes; after a longer outage one message may repeat. |
-| A run fails (model error, turn limit, crash loop) | The thread gets one notice, and messages queued behind it still run (`afterFailedRun: "continue"`). |
+| Situation                                         | What happens                                                                                                                                                                     |
+| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The same message arrives more than once           | Submitted with `discord:<message id>` as the request ID: answered once.                                                                                                          |
+| The process dies mid-answer                       | `harness.resume()` continues the run. A model request cut off is retried; a non-replay-safe tool call (like `bash`) reports `interrupted` to the model instead of running twice. |
+| Discord is down when the answer is ready          | Delivery is an outbox: answers are posted in order, and a per-conversation cursor records what was posted. Unposted answers go out on the next pass or after a restart.          |
+| A post went out but the cursor did not advance    | The post is re-sent with the same nonce, which Discord drops for a few minutes; after a longer outage one message may repeat.                                                    |
+| A run fails (model error, turn limit, crash loop) | The thread gets one notice, and messages queued behind it still run (`afterFailedRun: "continue"`).                                                                              |
 
 ## Running it
 
@@ -61,10 +61,16 @@ npm run mock-model
 
 ## Development
 
+Install the Rust-based linter once with `cargo install deslop-please --version 0.3.0 --locked`, then run all checks:
+
 ```sh
 npm run typecheck
+npm run lint
+npm run format:check
 npm test
 ```
+
+`npm run format` applies Prettier to the TypeScript, JSON, Markdown, and workflow files. CI runs the same checks.
 
 Tests run the core (intake, delivery, failures, tools, workspace plugins, restarts) against Pi's faux model and a fake
 chat, without Discord.

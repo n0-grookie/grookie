@@ -10,7 +10,10 @@
     "start": "node src/main.ts",
     "mock-model": "node scripts/mock-model.ts",
     "test": "node --test 'src/**/*.test.ts'",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "lint": "deslop-please",
+    "format": "prettier --write src \"scripts/**/*.ts\" package.json package-lock.json tsconfig.json .prettierrc.json README.md \".github/workflows/*.yml\"",
+    "format:check": "prettier --check src \"scripts/**/*.ts\" package.json package-lock.json tsconfig.json .prettierrc.json README.md \".github/workflows/*.yml\""
   },
   "dependencies": {
     "@earendil-works/chord": "1.10.0",
@@ -23,6 +26,7 @@
   },
   "devDependencies": {
     "@types/node": "24.19.5",
+    "prettier": "3.10.3",
     "typescript": "7.1.2"
   }
 }

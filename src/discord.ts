@@ -74,10 +74,7 @@ export class DiscordBridge implements ChatPort {
 	}
 
 	/** Connect and start handling live events. */
-	async start(
-		onMessage: (message: IncomingMessage) => Promise<void>,
-		leadStore?: LeadIntakeStore,
-	): Promise<void> {
+	async start(onMessage: (message: IncomingMessage) => Promise<void>, leadStore?: LeadIntakeStore): Promise<void> {
 		this.#onMessage = onMessage;
 		this.#leadStore = leadStore;
 		this.client.on(Events.ShardReady, () => {
@@ -242,9 +239,7 @@ export class DiscordBridge implements ChatPort {
 		botId: string,
 	): Promise<void> {
 		const source = leadSourceOf(message, reactorName);
-		const anchor = isInChannel(message, lead.channelId)
-			? message
-			: await this.#postLeadPointer(source, lead, emoji);
+		const anchor = isInChannel(message, lead.channelId) ? message : await this.#postLeadPointer(source, lead, emoji);
 		const thread = await this.#ensureThread(anchor, botId, {
 			name: leadThreadName(source),
 			autoArchive: autoArchiveFor(anchor),
@@ -331,7 +326,9 @@ async function toIncoming(message: Message, thread: ThreadChannel, botId: string
 		text = `(replying to ${name}'s message at ${formatTimestamp(reference.createdTimestamp)})\n${text}`;
 	}
 	if (message.attachments.size > 0) {
-		const files = [...message.attachments.values()].map((file) => `- ${file.name} (${file.contentType ?? "file"}): ${file.url}`);
+		const files = [...message.attachments.values()].map(
+			(file) => `- ${file.name} (${file.contentType ?? "file"}): ${file.url}`,
+		);
 		text = `${text}\nAttachments:\n${files.join("\n")}`;
 	}
 	return {
@@ -366,7 +363,7 @@ export function isReactionCandidate(message: Pick<Message, "author">, botId: str
 function leadSourceOf(message: Message, reactorName: string): LeadSource {
 	const channel = message.channel;
 	const threadParent = channel.isThread() ? channel.parent : null;
-	const channelName = threadParent ? threadParent.name : ("name" in channel ? channel.name : null) ?? channel.id;
+	const channelName = threadParent ? threadParent.name : (("name" in channel ? channel.name : null) ?? channel.id);
 	return {
 		authorName: message.member?.displayName ?? message.author.displayName,
 		timestamp: formatTimestamp(message.createdTimestamp),
