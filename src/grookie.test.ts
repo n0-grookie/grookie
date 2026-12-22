@@ -101,16 +101,8 @@ function message(id: string, text: string): IncomingMessage {
 	};
 }
 
-async function until(check: () => boolean | Promise<boolean>, what: string, ms = 5_000): Promise<void> {
-	const deadline = Date.now() + ms;
-	while (!(await check())) {
-		if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
-		await new Promise((resolve) => setTimeout(resolve, 10));
-	}
-}
-
 async function idle(grookie: Grookie): Promise<void> {
-	await grookie.harness.waitForIdle(BACKGROUND_CONTEXT);
+	await grookie.waitForIdle();
 }
 
 test("a message seen twice is answered once, and the answer is posted once", async () => {
@@ -120,8 +112,6 @@ test("a message seen twice is answered once, and the answer is posted once", asy
 	await grookie.ingest(message("m1", "hi"));
 	await grookie.ingest(message("m1", "hi"));
 	await idle(grookie);
-	await until(() => chat.sent.length === 1, "the answer");
-	await new Promise((resolve) => setTimeout(resolve, 100));
 	assert.deepEqual(chat.sent, [{ threadId: "thread-1", content: "Hello Ann." }]);
 	await grookie.close();
 });
@@ -155,11 +145,10 @@ test("an answer committed while Discord was down is posted after a restart", asy
 
 	chat.down = false;
 	const second = await open();
-	await until(() => chat.sent.length === 1, "the delivery after restart");
+	await idle(second);
 	// Seen again in catch-up after the restart: no second run, no second post.
 	await second.ingest(message("m1", "question"));
 	await idle(second);
-	await new Promise((resolve) => setTimeout(resolve, 100));
 	assert.deepEqual(
 		chat.sent.map((post) => post.content),
 		["Answer one."],
@@ -176,19 +165,17 @@ test("a failed run is reported in the thread once, and the next message still ru
 	const grookie = await open();
 	await grookie.ingest(message("m1", "first"));
 	await idle(grookie);
-	await until(() => chat.sent.length === 1, "the failure notice");
 	assert.match(chat.sent[0]!.content, /couldn't finish that \(model_error/);
 
 	await grookie.ingest(message("m2", "second"));
 	await idle(grookie);
-	await until(() => chat.sent.length === 2, "the second answer");
 	assert.equal(chat.sent[1]!.content, "Better now.");
 	await grookie.close();
 
 	// Delivery state, not Discord's nonce memory, keeps a restart from posting anything again.
 	chat.forgetNonces();
 	const reopened = await open();
-	await new Promise((resolve) => setTimeout(resolve, 200));
+	await idle(reopened);
 	assert.equal(chat.sent.length, 2);
 	await reopened.close();
 });
@@ -233,7 +220,6 @@ test("agent can react or stay silent without a Discord post", async () => {
 
 	await grookie.ingest(message("m2", "Ann: side conversation"));
 	await idle(grookie);
-	await new Promise((resolve) => setTimeout(resolve, 100));
 	assert.deepEqual(chat.sent, []);
 	assert.equal(chat.reactions.length, 1);
 	await grookie.close();
@@ -251,8 +237,6 @@ test("a reaction can accompany assistant text in the same message", async () => 
 	const grookie = await open();
 	await grookie.ingest(message("m1", "hi"));
 	await idle(grookie);
-	await until(() => chat.sent.length === 1, "the text accompanying the reaction");
-	await new Promise((resolve) => setTimeout(resolve, 100));
 	assert.deepEqual(chat.sent, [{ threadId: "thread-1", content: "Thanks, Ann." }]);
 	assert.deepEqual(chat.reactions, [{ threadId: "thread-1", messageId: "m1", emoji: "🎉" }]);
 	await grookie.close();
@@ -292,7 +276,6 @@ test("workspace skills and extensions hot-load via reload_plugins", async () => 
 	]);
 	await grookie.ingest(message("m1", "reload and roll"));
 	await idle(grookie);
-	await until(() => chat.sent.length === 1, "the answer");
 	assert.equal(chat.sent[0]!.content, "You rolled a 4.");
 
 	const { messages } = await (await grookie.conversationOf("thread-1"))!.context(BACKGROUND_CONTEXT);
@@ -333,7 +316,6 @@ test("a broken extension on reload does not unload a working extension", async (
 	]);
 	await grookie.ingest(message("m1", "reload and roll"));
 	await idle(grookie);
-	await until(() => chat.sent.length === 1, "the answer");
 	assert.equal(chat.sent[0]!.content, "Still rolled a 6.");
 
 	const { messages } = await (await grookie.conversationOf("thread-1"))!.context(BACKGROUND_CONTEXT);
@@ -364,7 +346,6 @@ test("extra pi-durable extensions can be supplied statically", async () => {
 	const grookie = await open();
 	await grookie.ingest(message("m1", "flip"));
 	await idle(grookie);
-	await until(() => chat.sent.length === 1, "the answer");
 	assert.equal(chat.sent[0]!.content, "Heads.");
 	await grookie.close();
 });
@@ -388,7 +369,6 @@ test("code mode reads history on demand without host globals or history turns", 
 	const first = await open();
 	await first.ingest(message("m1", "hi"));
 	await idle(first);
-	await until(() => chat.sent.length === 1, "the answer");
 	assert.deepEqual(chat.listCalls, ["thread-1"]);
 	await first.close();
 

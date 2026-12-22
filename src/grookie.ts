@@ -40,6 +40,7 @@ const DELIVERY_RETRY_MS = 30_000;
 const QUIET_FAILURES = new Set(["aborted", "reset"]);
 
 type Log = Pick<Console, "log" | "warn" | "error">;
+type DeliveryState = { again: boolean; timer?: NodeJS.Timeout; done: Promise<void>; finish: () => void };
 
 export interface GrookieOptions {
 	storage: Storage;
@@ -83,9 +84,10 @@ export class Grookie {
 	/** Per-thread queue, so a thread's conversation is created once. */
 	readonly #threadLocks = new Map<string, Promise<unknown>>();
 	/** Conversations being delivered; `again` asks the running pass for another round. */
-	readonly #delivery = new Map<ConversationId, { again: boolean; timer?: NodeJS.Timeout }>();
+	readonly #delivery = new Map<ConversationId, DeliveryState>();
 	readonly #typing = new Map<ConversationId, NodeJS.Timeout>();
 	#observer: { detach(): void } | undefined;
+	#catchUp: Promise<void> = Promise.resolve();
 	#closed = false;
 
 	private constructor(harness: Harness, options: GrookieOptions, plugins: WorkspacePlugins, codemode: CodemodeSandbox) {
@@ -158,6 +160,18 @@ export class Grookie {
 		);
 	}
 
+	/** Wait for runs, startup catch-up, and active delivery passes. Scheduled retry backoff counts as idle. */
+	async waitForIdle(): Promise<void> {
+		for (;;) {
+			await this.harness.waitForIdle(context);
+			await this.#catchUp;
+			const active = [...this.#delivery.values()].filter((state) => state.timer === undefined);
+			await Promise.all(active.map((state) => state.done));
+			await this.harness.waitForIdle(context);
+			if ([...this.#delivery.values()].every((state) => state.timer !== undefined)) return;
+		}
+	}
+
 	/** The conversation answering a thread, if there is one. */
 	async conversationOf(threadId: string): Promise<Conversation | undefined> {
 		const mapping = await this.harness.snapshot(ThreadConversation, threadId, context);
@@ -213,16 +227,19 @@ export class Grookie {
 					}
 				}
 				if (toDeliver.size === 0 && liveUpdates.size === 0) return;
+				// Register delivery before returning to the Session; only its session calls are deferred.
+				for (const id of toDeliver) this.#scheduleDelivery(id);
 				queueMicrotask(() => {
 					if (this.#closed) return;
-					for (const id of toDeliver) this.#scheduleDelivery(id);
 					for (const [id, live] of liveUpdates) this.#syncTyping(id, live);
 				});
 			},
 			end: () => {},
 		});
 		this.harness.resume();
-		void this.#catchUpDelivery().catch((error: unknown) => this.#log.error("Delivery catch-up failed:", error));
+		this.#catchUp = this.#catchUpDelivery().catch((error: unknown) =>
+			this.#log.error("Delivery catch-up failed:", error),
+		);
 	}
 
 	async #catchUpDelivery(): Promise<void> {
@@ -287,12 +304,20 @@ export class Grookie {
 			running.again = true;
 			return;
 		}
-		const state: { again: boolean; timer?: NodeJS.Timeout } = { again: false };
+		const { promise: done, resolve: finish } = Promise.withResolvers<void>();
+		const state: DeliveryState = { again: false, done, finish };
 		this.#delivery.set(conversationId, state);
-		void this.#deliverLoop(conversationId, state);
+		queueMicrotask(() => {
+			if (this.#closed) {
+				this.#delivery.delete(conversationId);
+				finish();
+				return;
+			}
+			void this.#deliverLoop(conversationId, state).finally(finish);
+		});
 	}
 
-	async #deliverLoop(conversationId: ConversationId, state: { again: boolean; timer?: NodeJS.Timeout }): Promise<void> {
+	async #deliverLoop(conversationId: ConversationId, state: DeliveryState): Promise<void> {
 		try {
 			do {
 				state.again = false;
