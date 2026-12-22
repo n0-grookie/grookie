@@ -41,14 +41,14 @@ test("mentions are removed", () => {
 	assert.equal(stripMention("<@123> hi  there <@!123>", "123"), "hi there");
 });
 
-test("model-facing messages and reactions carry stable thread-local IDs", () => {
-	const base = { id: "msg1", authorName: "Ann", at: "2026-12-21 13:00 UTC", text: "hi" };
-	assert.equal(formatForModel(base), "[msg1 Ann]: hi");
+test("model-facing messages use Discord IDs and reactions name their target", () => {
+	const base = { authorName: "Ann", at: "2026-12-21 13:00 UTC", text: "hi", messageId: "m1" };
+	assert.equal(formatForModel(base), "[msgm1 Ann]: hi");
 	assert.equal(
-		formatForModel({ ...base, id: "ev1", reaction: { targetId: "msg1", emoji: ":wave:" } }),
-		"[ev1 Ann reacted with :wave: to msg1]",
+		formatForModel({ ...base, messageId: "reaction-event", reaction: { targetMessageId: "m1", emoji: ":wave:" } }),
+		"[Ann reacted with :wave: to msgm1]",
 	);
-	assert.equal(formatForModel({ ...base, id: undefined }), "[2026-12-21 13:00 UTC] Ann: hi");
+	assert.equal(formatForModel({ ...base, messageId: "lead-intake:m1" }), "[2026-12-21 13:00 UTC] Ann: hi");
 });
 
 test("nonces are stable, distinct, and fit Discord", () => {

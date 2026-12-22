@@ -35,8 +35,6 @@ export interface Config {
 	dataDir: string;
 	/** Working directory of Grookie's file and shell tools. */
 	workspaceDir: string;
-	/** How far back to look for messages missed while disconnected. */
-	catchUpMs: number;
 	model: ModelConfig;
 	/** Opt-in: undefined unless GROOKIE_LEAD_CHANNEL_ID is set. */
 	leadIntake?: LeadIntakeConfig;
@@ -58,7 +56,6 @@ export function loadConfig(env: Env = process.env): Config {
 		allowedRoleIds: idSet(env, "GROOKIE_ALLOWED_ROLE_IDS"),
 		dataDir: resolve(optional(env, "GROOKIE_DATA_DIR") ?? "state"),
 		workspaceDir: resolve(optional(env, "GROOKIE_WORKSPACE") ?? "workspace"),
-		catchUpMs: integer(env, "GROOKIE_CATCH_UP_MINUTES", 60) * 60_000,
 		model: {
 			baseUrl: required(env, "GROOKIE_MODEL_BASE_URL").replace(/\/+$/, ""),
 			id: required(env, "GROOKIE_MODEL"),

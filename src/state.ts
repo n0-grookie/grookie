@@ -46,54 +46,13 @@ export const LeadIntake = defineDocFamily<{ threadId: string | null }, null>({
 });
 
 export type DiscordMessageData = {
-	/** Thread-local ID (msg… or ev…); absent only for synthetic lead-intake prose. */
-	id?: string;
-	/** Discord message ID, or the deduplication ID of a reaction event. */
 	messageId: string;
 	authorId: string;
 	authorName: string;
-	authorBot: boolean;
 	at: string;
 	text: string;
-	reaction?: { targetId: string; targetMessageId: string; emoji: string };
+	reaction?: { targetMessageId: string; emoji: string };
 };
 
 /** How a Discord message shows in the transcript; the model sees the formatted text as the user message. */
 export const DiscordMessageEntry = defineEntry<DiscordMessageData>("grookie.discord-message");
-
-/** Independent per-thread sequences for message and reaction-event IDs. */
-export const ThreadCounters = defineDoc<{ messages: number; events: number }>({
-	kind: "grookie.thread-counters",
-	version: 1,
-	scope: "conversation",
-	history: "rewindable",
-	fork: "asOf",
-	initial: () => ({ messages: 0, events: 0 }),
-	checkpointWhen: () => true,
-});
-
-/** External Discord/deduplication key to thread-local ID. An empty ID is allocated in the same commit. */
-export const ThreadEntityByKey = defineDocFamily<{ id: string }, { id: string }>({
-	kind: "grookie.thread-entity-by-key",
-	version: 1,
-	scope: "conversation",
-	family: true,
-	history: "rewindable",
-	fork: "asOf",
-	initial: (seed) => seed,
-	checkpointWhen: () => true,
-});
-
-type ThreadEntityRecord = { key: string; data: DiscordMessageData };
-
-/** Thread-local ID to its immutable first-observed snapshot and external key. */
-export const ThreadEntityById = defineDocFamily<ThreadEntityRecord, ThreadEntityRecord>({
-	kind: "grookie.thread-entity-by-id",
-	version: 1,
-	scope: "conversation",
-	family: true,
-	history: "rewindable",
-	fork: "asOf",
-	initial: (seed) => seed,
-	checkpointWhen: () => true,
-});

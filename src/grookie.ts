@@ -1,5 +1,4 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import { copyJson } from "@earendil-works/chord/json";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { Models } from "@earendil-works/pi-ai/models";
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
@@ -20,31 +19,19 @@ import {
 	type ModelRef,
 	section,
 	type Storage,
-	type ToolExecutionApi,
 	type ToolRegistration,
-	type Tx,
 } from "@earendil-works/pi-durable";
 import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
-import { arr, bool, int, obj, oneOf, opt, str, union } from "@earendil-works/pi-schema";
+import { arr, obj, oneOf, str } from "@earendil-works/pi-schema";
 
-import type { ChatMessage, ChatPort, IncomingMessage } from "./chat.ts";
+import type { ChatPort, IncomingMessage } from "./chat.ts";
 import type { ThinkingLevel } from "./config.ts";
 import { deliveryNonce, formatForModel, formatTimestamp, splitForDiscord } from "./format.ts";
 import { WorkspacePlugins } from "./plugins.ts";
-import {
-	Delivery,
-	DiscordMessageEntry,
-	type DiscordMessageData,
-	LeadIntake,
-	ThreadConversation,
-	ThreadCounters,
-	ThreadEntityById,
-	ThreadEntityByKey,
-	ThreadInfo,
-} from "./state.ts";
+import { Delivery, DiscordMessageEntry, LeadIntake, ThreadConversation, ThreadInfo } from "./state.ts";
 
 const context = BACKGROUND_CONTEXT;
 const TYPING_INTERVAL_MS = 8_000;
@@ -67,11 +54,11 @@ export interface GrookieOptions {
 }
 
 const PERSONA = `You are Grookie, a calm and useful companion in the company Discord.
-You answer messages in Discord threads. Messages look like [msg12 Philipp]: Hi! and reactions like
-[ev34 rklaehn reacted with :wave: to msg12]. Joining a thread does not inject its earlier history; in code mode, use
-tools.thread.messages() to inspect it on demand, and tools.thread.message({ id: "msg12" }) or
-tools.thread.event({ id: "ev34" }) for immutable metadata snapshots. Several people may talk in one thread; address
-them by name when it helps. Write your replies as plain messages, without a timestamp or name in front. Not every message or reaction needs an answer: when an event is directed at
+You answer messages in Discord threads. Messages look like [msg1584987982522355823 Philipp]: Hi! and reactions like
+[Philipp reacted with :wave: to msg1584987982522355823]. Joining a thread does not inject its earlier history; in code
+mode, use tools.thread.messages() to read recent history on demand. Several people may talk in one thread; address them
+by name when it helps. Write your replies as plain messages,
+without a timestamp or name in front. Not every message or reaction needs an answer: when an event is directed at
 someone else or needs no response, call stay_silent instead of writing a reply. Use react_to_message for an emoji
 response; it ends the run, so include any text you want posted in that same assistant message.
 Use your tools when they help answer or complete a task. Never claim to have done something or checked a source you
@@ -150,7 +137,14 @@ export class Grookie {
 	/** Answer a chat message. Safe to call more than once for the same message. */
 	async ingest(message: IncomingMessage): Promise<void> {
 		const conversation = await this.#conversationFor(message);
-		const data = await conversation.commit((tx) => intakeData(tx, conversation.id, message), context);
+		const data = {
+			messageId: message.messageId,
+			authorId: message.authorId,
+			authorName: message.authorName,
+			at: formatTimestamp(message.createdAt),
+			text: message.text,
+			...(message.reaction === undefined ? {} : { reaction: message.reaction }),
+		};
 		await conversation.submit(
 			{
 				type: "input",
@@ -411,93 +405,20 @@ function deliverableText(message: AssistantMessage | undefined): string {
 		.trim();
 }
 
-type NewThreadEntity = Omit<DiscordMessageData, "id">;
-type StoredThreadEntity = DiscordMessageData & { id: string };
-
-function dataOf(message: ChatMessage): NewThreadEntity {
-	return {
-		messageId: message.messageId,
-		authorId: message.authorId,
-		authorName: message.authorName,
-		authorBot: message.authorBot,
-		at: formatTimestamp(message.createdAt),
-		text: message.text,
-	};
-}
-
-async function intakeData(tx: Tx, conversationId: ConversationId, message: IncomingMessage): Promise<DiscordMessageData> {
-	if (message.synthetic === true) return dataOf(message);
-	if (message.reaction !== undefined) {
-		const target = await internEntity(
-			tx,
-			conversationId,
-			`message:${message.reaction.targetMessageId}`,
-			"message",
-			dataOf(message.reaction.target),
-		);
-		return internEntity(tx, conversationId, `event:${message.messageId}`, "event", {
-			...dataOf(message),
-			reaction: {
-				targetId: target.id,
-				targetMessageId: message.reaction.targetMessageId,
-				emoji: message.reaction.emoji,
-			},
-		});
-	}
-	return internEntity(tx, conversationId, `message:${message.messageId}`, "message", dataOf(message));
-}
-
-/** Return the first snapshot for an external key, allocating its local ID and mappings in this commit if new. */
-async function internEntity(
-	tx: Tx,
-	conversationId: ConversationId,
-	key: string,
-	kind: "message" | "event",
-	data: NewThreadEntity,
-): Promise<StoredThreadEntity> {
-	const byKey = await tx.doc(ThreadEntityByKey, conversationId, key, { id: "" });
-	if (byKey.id !== "") {
-		const existing = await tx.doc(ThreadEntityById, conversationId, byKey.id, { key, data: { ...data, id: byKey.id } });
-		return copyJson({ ...existing.data, id: byKey.id }) as StoredThreadEntity;
-	}
-	const counters = await tx.doc(ThreadCounters, conversationId);
-	let id: string;
-	if (kind === "message") {
-		counters.messages += 1;
-		id = `msg${counters.messages}`;
-	} else {
-		counters.events += 1;
-		id = `ev${counters.events}`;
-	}
-	byKey.id = id;
-	const entity = await tx.doc(ThreadEntityById, conversationId, id, { key, data: { ...data, id } });
-	return copyJson({ ...entity.data, id }) as StoredThreadEntity;
-}
-
-async function discordMessageId(id: string, api: ToolExecutionApi, context: Context): Promise<string> {
-	const entity = await api.snapshot(ThreadEntityById, api.conversationId, id, context);
-	if (entity === undefined || entity.data.reaction !== undefined) throw new Error(`Unknown thread message ${id}`);
-	return entity.data.messageId;
-}
-
 function coreExtension(options: GrookieOptions): Extension {
 	const levels = options.thinkingLevels;
 	const tools: ToolRegistration[] = [
 		defineTool({
 			name: "react_to_message",
 			description:
-				"Add an emoji reaction to a message and end the run. Identify it with either a local msg… id or a raw discordId. Call it by itself; include any reply text in the same assistant message, since no text means no Discord post.",
-			parameters: union([
-				obj({ emoji: str({ minLength: 1, maxLength: 128 }), id: str({ pattern: "^msg[1-9][0-9]*$" }) }),
-				obj({ emoji: str({ minLength: 1, maxLength: 128 }), discordId: str({ minLength: 1 }) }),
-			]),
+				"Add an emoji reaction to the numeric Discord message ID in the triggering msg… reference and end the run. Call it by itself; include any reply text in the same assistant message, since no text means no Discord post.",
+			parameters: obj({ emoji: str({ minLength: 1, maxLength: 128 }), messageId: str({ minLength: 1 }) }),
 			execute: async (args, api, callContext) => {
 				const info = await api.snapshot(ThreadInfo, api.conversationId, callContext);
 				if (info === undefined || info.threadId === "") throw new Error("This conversation has no Discord thread");
-				const messageId = "id" in args ? await discordMessageId(args.id, api, callContext) : args.discordId;
-				await options.chat.react(info.threadId, messageId, args.emoji);
+				await options.chat.react(info.threadId, args.messageId, args.emoji);
 				return {
-					output: [{ type: "text", text: `Reacted with ${args.emoji} to message ${messageId}.` }],
+					output: [{ type: "text", text: `Reacted with ${args.emoji} to message ${args.messageId}.` }],
 					control: { terminate: true },
 				};
 			},
@@ -558,173 +479,45 @@ function coreExtension(options: GrookieOptions): Extension {
 	});
 }
 
-type ThreadMessageValue = {
-	id: string;
-	discordId: string;
-	authorId: string;
-	authorName: string;
-	authorBot: boolean;
-	at: string;
-	text: string;
-};
-
-type ThreadEventValue = {
-	id: string;
-	eventId: string;
-	authorId: string;
-	authorName: string;
-	authorBot: boolean;
-	at: string;
-	reaction: { targetId: string; targetDiscordId: string; emoji: string };
-};
-
 const threadMessageSchema = obj({
-	id: str({ description: "Stable thread-local msg… ID." }),
-	discordId: str({ description: "Raw Discord message ID; use fetchMessage with this explicit namespace." }),
+	id: str({ description: "msg followed by the raw Discord message ID." }),
 	authorId: str(),
 	authorName: str(),
-	authorBot: bool(),
 	at: str({ description: "Creation time, formatted as YYYY-MM-DD HH:MM UTC." }),
 	text: str(),
 });
 
-const threadEventSchema = obj({
-	id: str({ description: "Stable thread-local ev… ID." }),
-	eventId: str({ description: "Reaction-event deduplication ID." }),
-	authorId: str(),
-	authorName: str(),
-	authorBot: bool(),
-	at: str({ description: "Reaction time, formatted as YYYY-MM-DD HH:MM UTC." }),
-	reaction: obj({
-		targetId: str({ description: "Thread-local msg… ID of the reacted-to message." }),
-		targetDiscordId: str({ description: "Raw Discord ID of the reacted-to message." }),
-		emoji: str(),
-	}),
-});
-
-function messageValue(data: DiscordMessageData): ThreadMessageValue {
-	if (data.id === undefined || data.reaction !== undefined) throw new Error("This snapshot is not a thread message");
-	return {
-		id: data.id,
-		discordId: data.messageId,
-		authorId: data.authorId,
-		authorName: data.authorName,
-		authorBot: data.authorBot,
-		at: data.at,
-		text: data.text,
-	};
-}
-
-function eventValue(data: DiscordMessageData): ThreadEventValue {
-	if (data.id === undefined || data.reaction === undefined) throw new Error("This snapshot is not a thread event");
-	return {
-		id: data.id,
-		eventId: data.messageId,
-		authorId: data.authorId,
-		authorName: data.authorName,
-		authorBot: data.authorBot,
-		at: data.at,
-		reaction: {
-			targetId: data.reaction.targetId,
-			targetDiscordId: data.reaction.targetMessageId,
-			emoji: data.reaction.emoji,
-		},
-	};
-}
-
 function threadExtension(options: GrookieOptions): Extension {
-	const result = (value: ThreadMessageValue | ThreadEventValue | ThreadMessageValue[]) => ({
-		output: [{ type: "text" as const, text: JSON.stringify(value) }],
-		structuredOutput: value,
-	});
-	const info = async (api: ToolExecutionApi, context: Context) => {
-		const thread = await api.snapshot(ThreadInfo, api.conversationId, context);
-		if (thread === undefined || thread.threadId === "") throw new Error("This conversation has no Discord thread");
-		return thread;
-	};
-
 	return defineExtension({
 		name: "grookie-thread",
 		namespace: {
 			name: "thread",
-			description: "Read immutable snapshots of Discord thread messages and reaction events.",
-			instructions:
-				"Local ids are canonical strings: message({ id: \"msg12\" }) and event({ id: \"ev34\" }). messages() returns up to 50 recent messages, oldest first; limit is 1–100 and beforeDiscordId pages older raw Discord IDs. fetchMessage({ discordId }) is the separate raw-Discord fetch. IDs and first-observed snapshots stay stable across calls and restarts. Reading history never submits it as a new turn.",
+			description: "Read recent Discord thread history on demand.",
+			instructions: "messages() returns up to 100 recent messages, oldest first, without submitting them as turns.",
 		},
 		tools: [
 			defineTool({
 				name: "thread__messages",
-				description: "List recent Discord thread messages as immutable structured snapshots, oldest first.",
-				parameters: obj({
-					limit: opt(int({ minimum: 1, maximum: 100, default: 50 })),
-					beforeDiscordId: opt(str({ description: "Raw Discord message ID; return messages older than this one." })),
-				}),
+				description: "List up to 100 recent Discord thread messages, oldest first.",
+				parameters: obj({}),
 				structuredOutputSchema: arr(threadMessageSchema),
 				callers: ["tools"],
 				replay: "safe",
-				execute: async (args, api, context) => {
-					const thread = await info(api, context);
-					const messages = await options.chat.listMessages(thread.threadId, {
-						limit: args.limit ?? 50,
-						...(args.beforeDiscordId === undefined ? {} : { before: args.beforeDiscordId }),
-					});
-					const values = await api.commit(async (tx) => {
-						const snapshots: StoredThreadEntity[] = [];
-						for (const message of messages) {
-							snapshots.push(
-								await internEntity(tx, api.conversationId, `message:${message.messageId}`, "message", dataOf(message)),
-							);
-						}
-						return snapshots;
-					}, context);
-					return result(values.map(messageValue));
-				},
-			}),
-			defineTool({
-				name: "thread__message",
-				description: "Get one immutable message snapshot by its canonical local msg ID.",
-				parameters: obj({ id: str({ pattern: "^msg[1-9][0-9]*$" }) }),
-				structuredOutputSchema: threadMessageSchema,
-				callers: ["tools"],
-				replay: "safe",
-				execute: async (args, api, context) => {
-					await info(api, context);
-					const entity = await api.snapshot(ThreadEntityById, api.conversationId, args.id, context);
-					if (entity === undefined || entity.data.reaction !== undefined) {
-						throw new Error(`Unknown thread message ${args.id}; call tools.thread.messages() to list readable history`);
-					}
-					return result(messageValue(entity.data));
-				},
-			}),
-			defineTool({
-				name: "thread__fetch_message",
-				description: "Fetch one raw Discord message ID on demand and return its stable local snapshot.",
-				parameters: obj({ discordId: str({ minLength: 1 }) }),
-				structuredOutputSchema: threadMessageSchema,
-				callers: ["tools"],
-				replay: "safe",
-				execute: async (args, api, context) => {
-					const thread = await info(api, context);
-					const message = await options.chat.getMessage(thread.threadId, args.discordId);
-					const value = await api.commit(
-						(tx) => internEntity(tx, api.conversationId, `message:${message.messageId}`, "message", dataOf(message)),
-						context,
-					);
-					return result(messageValue(value));
-				},
-			}),
-			defineTool({
-				name: "thread__event",
-				description: "Get one immutable reaction-event snapshot by its canonical local ev ID.",
-				parameters: obj({ id: str({ pattern: "^ev[1-9][0-9]*$" }) }),
-				structuredOutputSchema: threadEventSchema,
-				callers: ["tools"],
-				replay: "safe",
-				execute: async (args, api, context) => {
-					await info(api, context);
-					const entity = await api.snapshot(ThreadEntityById, api.conversationId, args.id, context);
-					if (entity === undefined || entity.data.reaction === undefined) throw new Error(`Unknown thread event ${args.id}`);
-					return result(eventValue(entity.data));
+				execute: async (_args, api, context) => {
+					const info = await api.snapshot(ThreadInfo, api.conversationId, context);
+					if (info === undefined || info.threadId === "") throw new Error("This conversation has no Discord thread");
+					const messages = await options.chat.listMessages(info.threadId);
+					const values = messages.map((message) => ({
+						id: `msg${message.messageId}`,
+						authorId: message.authorId,
+						authorName: message.authorName,
+						at: formatTimestamp(message.createdAt),
+						text: message.text,
+					}));
+					return {
+						output: [{ type: "text", text: JSON.stringify(values) }],
+						structuredOutput: values,
+					};
 				},
 			}),
 		],
