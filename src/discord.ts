@@ -24,7 +24,7 @@ import {
 	type User,
 } from "discord.js";
 
-import type { ChatPort, IncomingMessage } from "./chat.ts";
+import type { ChatMessage, ChatPort, IncomingMessage } from "./chat.ts";
 import type { Config } from "./config.ts";
 import { formatTimestamp, stripMention } from "./format.ts";
 import {
@@ -152,6 +152,23 @@ export class DiscordBridge implements ChatPort {
 		await (await this.#thread(threadId)).leave();
 	}
 
+	async getMessage(threadId: string, messageId: string): Promise<ChatMessage> {
+		const me = this.client.user;
+		if (me === null) throw new Error("Discord is not ready");
+		const thread = await this.#readableThread(threadId);
+		return toChatMessage(await thread.messages.fetch(messageId), me.id);
+	}
+
+	async listMessages(threadId: string, options?: { limit?: number; before?: string }): Promise<ChatMessage[]> {
+		const me = this.client.user;
+		if (me === null) throw new Error("Discord is not ready");
+		const thread = await this.#readableThread(threadId);
+		const limit = Math.min(100, Math.max(1, options?.limit ?? 50));
+		const page = await thread.messages.fetch({ limit, ...(options?.before === undefined ? {} : { before: options.before }) });
+		const messages = [...page.values()].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
+		return Promise.all(messages.map((message) => toChatMessage(message, me.id)));
+	}
+
 	// ─── Intake ──────────────────────────────────────────────────────────────
 
 	async #consider(message: Message, cutoff: number): Promise<void> {
@@ -232,9 +249,21 @@ export class DiscordBridge implements ChatPort {
 				messageId: eventId,
 				authorId: reactor.id,
 				authorName: member.displayName,
+				authorBot: member.user.bot,
 				createdAt: Date.now(),
-				text: `(${emoji} reaction on ${target.authorName}'s message)\n${target.text}`,
-				reaction: { targetMessageId: message.id, emoji },
+				text: "",
+				reaction: {
+					targetMessageId: message.id,
+					emoji,
+					target: {
+						messageId: target.messageId,
+						authorId: target.authorId,
+						authorName: target.authorName,
+						authorBot: target.authorBot,
+						createdAt: target.createdAt,
+						text: target.text,
+					},
+				},
 			});
 		} finally {
 			this.#inFlightReactions.delete(eventId);
@@ -264,6 +293,8 @@ export class DiscordBridge implements ChatPort {
 			messageId: `lead-intake:${message.id}`,
 			authorId: botId,
 			authorName: "lead-intake",
+			authorBot: true,
+			synthetic: true,
 			createdAt: Date.now(),
 			text: leadSeedTurn(source, threadUrlOf(thread), lead.scriptPath, emoji),
 		});
@@ -372,6 +403,15 @@ export class DiscordBridge implements ChatPort {
 		if (channel === null || !channel.isThread()) throw new Error(`Channel ${threadId} is not a thread`);
 		return channel;
 	}
+
+	async #readableThread(threadId: string): Promise<ThreadChannel> {
+		const thread = await this.#thread(threadId);
+		const me = thread.guild.members.me ?? (await thread.guild.members.fetchMe().catch(() => null));
+		if (me === null || !thread.permissionsFor(me)?.has(READ_HISTORY)) {
+			throw new Error(`Grookie does not have permission to read thread ${threadId}`);
+		}
+		return thread;
+	}
 }
 
 async function joinThread(thread: ThreadChannel): Promise<ThreadChannel> {
@@ -381,6 +421,10 @@ async function joinThread(thread: ThreadChannel): Promise<ThreadChannel> {
 }
 
 async function toIncoming(message: Message, thread: ThreadChannel, botId: string): Promise<IncomingMessage> {
+	return { ...(await toChatMessage(message, botId)), threadId: thread.id, threadName: thread.name };
+}
+
+async function toChatMessage(message: Message, botId: string): Promise<ChatMessage> {
 	let text = stripMention(message.content, botId);
 	const reference = message.reference?.messageId ? await message.fetchReference().catch(() => null) : null;
 	if (reference !== null) {
@@ -392,11 +436,10 @@ async function toIncoming(message: Message, thread: ThreadChannel, botId: string
 		text = `${text}\nAttachments:\n${files.join("\n")}`;
 	}
 	return {
-		threadId: thread.id,
-		threadName: thread.name,
 		messageId: message.id,
 		authorId: message.author.id,
 		authorName: message.member?.displayName ?? message.author.displayName,
+		authorBot: message.author.bot,
 		createdAt: message.createdTimestamp,
 		text: text.trim() || "(empty message)",
 	};

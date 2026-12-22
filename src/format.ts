@@ -16,14 +16,17 @@ export function formatTimestamp(timestamp: number): string {
 
 /** The user message the model sees for one Discord message or reaction notification. */
 export function formatForModel(message: {
+	id?: string;
 	authorName: string;
 	at: string;
 	text: string;
-	messageId: string;
-	reaction?: { targetMessageId: string };
+	reaction?: { targetId: string; emoji: string };
 }): string {
-	const target = message.reaction?.targetMessageId ?? message.messageId;
-	return `[${message.at}] ${message.authorName}: ${message.text}\n[Discord message ID: ${target}]`;
+	if (message.id !== undefined && message.reaction !== undefined) {
+		return `[${message.id} ${message.authorName} reacted with ${message.reaction.emoji} to ${message.reaction.targetId}]`;
+	}
+	if (message.id !== undefined) return `[${message.id} ${message.authorName}]: ${message.text}`;
+	return `[${message.at}] ${message.authorName}: ${message.text}`;
 }
 
 /** A Discord nonce (at most 25 characters) that is the same every time one piece of one entry is posted. */

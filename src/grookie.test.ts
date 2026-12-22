@@ -11,7 +11,7 @@ import { defineExtension, defineTool, type Extension } from "@earendil-works/pi-
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { obj, str } from "@earendil-works/pi-schema";
 
-import type { ChatPort, IncomingMessage } from "./chat.ts";
+import type { ChatMessage, ChatPort, IncomingMessage } from "./chat.ts";
 import type { ThinkingLevel } from "./config.ts";
 import { Grookie } from "./grookie.ts";
 
@@ -23,6 +23,9 @@ class FakeChat implements ChatPort {
 	readonly left: string[] = [];
 	readonly typed: string[] = [];
 	readonly reactions: { threadId: string; messageId: string; emoji: string }[] = [];
+	readonly history: { threadId: string; message: ChatMessage }[] = [];
+	readonly getCalls: { threadId: string; messageId: string }[] = [];
+	readonly listCalls: { threadId: string; options?: { limit?: number; before?: string } }[] = [];
 	readonly #nonces = new Set<string>();
 	down = false;
 
@@ -44,6 +47,18 @@ class FakeChat implements ChatPort {
 	}
 	async leave(threadId: string): Promise<void> {
 		this.left.push(threadId);
+	}
+	async getMessage(threadId: string, messageId: string): Promise<ChatMessage> {
+		this.getCalls.push({ threadId, messageId });
+		const found = this.history.find((entry) => entry.threadId === threadId && entry.message.messageId === messageId);
+		if (found === undefined) throw new Error(`Unknown message ${messageId}`);
+		return found.message;
+	}
+	async listMessages(threadId: string, options?: { limit?: number; before?: string }): Promise<ChatMessage[]> {
+		this.listCalls.push({ threadId, options });
+		const messages = this.history.filter((entry) => entry.threadId === threadId).map((entry) => entry.message);
+		const end = options?.before === undefined ? messages.length : messages.findIndex((message) => message.messageId === options.before);
+		return messages.slice(Math.max(0, end - (options?.limit ?? 50)), end);
 	}
 }
 
@@ -83,15 +98,22 @@ async function setup(
 	return { faux, chat, open, dataDir, workspaceDir };
 }
 
-function message(id: string, text: string): IncomingMessage {
+function chatMessage(id: string, text: string): ChatMessage {
 	return {
-		threadId: "thread-1",
-		threadName: "Grookie: test",
 		messageId: id,
 		authorId: "user-1",
 		authorName: "Ann",
+		authorBot: false,
 		createdAt: Date.UTC(2026, 11, 18, 12, 0),
 		text,
+	};
+}
+
+function message(id: string, text: string): IncomingMessage {
+	return {
+		...chatMessage(id, text),
+		threadId: "thread-1",
+		threadName: "Grookie: test",
 	};
 }
 
@@ -210,7 +232,7 @@ test("core tools leave the thread and adjust thinking level", async () => {
 test("agent can react or stay silent without a Discord post", async () => {
 	const { faux, chat, open } = await setup("silent-interactions");
 	faux.setResponses([
-		fauxAssistantMessage(fauxToolCall("react_to_message", { emoji: "👍", messageId: "m1" }), { stopReason: "toolUse" }),
+		fauxAssistantMessage(fauxToolCall("react_to_message", { emoji: "👍", id: "msg1" }), { stopReason: "toolUse" }),
 		fauxAssistantMessage(
 			[{ type: "text", text: "This draft must not be posted." }, fauxToolCall("stay_silent", {})],
 			{ stopReason: "toolUse" },
@@ -219,8 +241,8 @@ test("agent can react or stay silent without a Discord post", async () => {
 	]);
 	const grookie = await open();
 	await grookie.ingest({
-		...message("reaction:m1:user-1:👍", "(👍 reaction on Ann's message)\nhi"),
-		reaction: { targetMessageId: "m1", emoji: "👍" },
+		...message("reaction:m1:user-1:👍", ""),
+		reaction: { targetMessageId: "m1", emoji: "👍", target: chatMessage("m1", "hi") },
 	});
 	await idle(grookie);
 	assert.deepEqual(chat.reactions, [{ threadId: "thread-1", messageId: "m1", emoji: "👍" }]);
@@ -237,7 +259,7 @@ test("a reaction can accompany assistant text in the same message", async () => 
 	const { faux, chat, open } = await setup("reaction-with-text");
 	faux.setResponses([
 		fauxAssistantMessage(
-			[{ type: "text", text: "Thanks, Ann." }, fauxToolCall("react_to_message", { emoji: "🎉", messageId: "m1" })],
+			[{ type: "text", text: "Thanks, Ann." }, fauxToolCall("react_to_message", { emoji: "🎉", discordId: "m1" })],
 			{ stopReason: "toolUse" },
 		),
 		fauxAssistantMessage("Should never be used."),
@@ -398,6 +420,93 @@ test("code mode calls conversation tools inside an isolated QuickJS sandbox", as
 	const results = messages.filter((m) => m.role === "toolResult").map((m) => JSON.stringify(m));
 	const result = results.find((text) => text.includes("hello from QuickJS"));
 	assert.match(result!, /hello from QuickJS\|undefined\|undefined\|undefined/);
+	await grookie.close();
+});
+
+test("thread history is fetched on demand and snapshots keep their IDs across restarts", async () => {
+	const { faux, chat, open } = await setup("thread-history");
+	chat.history.push(
+		{ threadId: "thread-1", message: chatMessage("old-1", "older one") },
+		{ threadId: "thread-1", message: chatMessage("old-2", "older two") },
+	);
+	faux.setResponses([
+		fauxAssistantMessage(
+			fauxToolCall("codemode", {
+				code: [
+					"const messages = await tools.thread.messages();",
+					"const first = await tools.thread.message({ id: messages[0].id });",
+					"const byId = await tools.thread.message({ id: \"msg2\" });",
+					'const fetched = await tools.thread.fetchMessage({ discordId: "old-1" });',
+					"let rejected = false; try { await tools.thread.message({ id: \"old-1\" }); } catch { rejected = true; }",
+					"return `${messages.length}|${messages.map((message) => message.id).join(\",\")}|${first.text}|${first.text === byId.text}|${fetched.id}|${rejected}`;",
+				].join("\n"),
+			}),
+			{ stopReason: "toolUse" },
+		),
+		fauxAssistantMessage("First."),
+		fauxAssistantMessage(
+			fauxToolCall("codemode", {
+				code: "const message = await tools.thread.message({ id: \"msg2\" }); return `${message.id}|${message.text}`;",
+			}),
+			{ stopReason: "toolUse" },
+		),
+		fauxAssistantMessage("Second."),
+	]);
+
+	const first = await open();
+	await first.ingest(message("m1", "hi"));
+	await idle(first);
+	await until(() => chat.sent.length === 1, "the first answer");
+	assert.equal(chat.listCalls.length, 1);
+	assert.equal(chat.getCalls.length, 1);
+	await first.close();
+
+	chat.history[0]!.message.text = "edited later";
+	const second = await open();
+	await second.ingest(message("m2", "again"));
+	await idle(second);
+	await until(() => chat.sent.length === 2, "the second answer");
+	assert.equal(chat.listCalls.length, 1, "opening and intake must not fetch history");
+
+	const { messages } = await (await second.conversationOf("thread-1"))!.context(BACKGROUND_CONTEXT);
+	const users = messages.filter((message) => message.role === "user");
+	assert.equal(users.length, 2, "history must not become extra user turns");
+	assert.match(JSON.stringify(users[0]), /\[msg1 Ann\]: hi/);
+	assert.match(JSON.stringify(users[1]), /\[msg4 Ann\]: again/);
+	const results = messages.filter((message) => message.role === "toolResult").map((message) => JSON.stringify(message));
+	assert.ok(results.some((text) => text.includes("2|msg2,msg3|older one|true|msg2|true")));
+	assert.ok(results.some((text) => text.includes("msg2|older one")));
+	assert.ok(!results.some((text) => text.includes("msg2|edited later")));
+	await second.close();
+});
+
+test("reaction events and their targets resolve through tools.thread", async () => {
+	const { faux, chat, open } = await setup("thread-event");
+	faux.setResponses([
+		fauxAssistantMessage(
+			fauxToolCall("codemode", {
+				code: [
+					"const event = await tools.thread.event({ id: \"ev1\" });",
+					"const target = await tools.thread.message({ id: event.reaction.targetId });",
+					"return `${event.id}|${event.reaction.emoji}|${target.id}|${target.text}`;",
+				].join("\n"),
+			}),
+			{ stopReason: "toolUse" },
+		),
+		fauxAssistantMessage("Done."),
+	]);
+	const grookie = await open();
+	await grookie.ingest({
+		...message("reaction:m1:user-1:👍", ""),
+		reaction: { targetMessageId: "m1", emoji: "👍", target: chatMessage("m1", "hi") },
+	});
+	await idle(grookie);
+	await until(() => chat.sent.length === 1, "the answer");
+
+	const { messages } = await (await grookie.conversationOf("thread-1"))!.context(BACKGROUND_CONTEXT);
+	assert.match(JSON.stringify(messages.find((message) => message.role === "user")), /\[ev1 Ann reacted with 👍 to msg1\]/);
+	const results = messages.filter((message) => message.role === "toolResult").map((message) => JSON.stringify(message));
+	assert.ok(results.some((text) => text.includes("ev1|👍|msg1|hi")));
 	await grookie.close();
 });
 

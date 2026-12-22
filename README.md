@@ -10,7 +10,8 @@ call is committed to SQLite before anything is shown, so a crash or restart pick
   threads it is a member of. One thread is one durable conversation.
 - Has file and shell tools in its workspace directory (`read`, `write`, `edit`, `bash`).
 - Can run model-written JavaScript in a durable QuickJS sandbox (`codemode`). Scripts call existing tools and have no
-  direct Node.js, network, or environment access.
+  direct Node.js, network, or environment access. Joining a thread does not backfill its history; `tools.thread.messages()`
+  reads readable messages on demand without turning them into new conversation turns.
 - Can raise its own thinking level for hard tasks (`set_thinking_level`) and leave threads (`leave_thread`).
 - Can extend itself by writing skills, extensions, or MCP server configs into `$GROOKIE_WORKSPACE/.grookie/` and
   calling `reload_plugins`.
