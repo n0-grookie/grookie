@@ -11,6 +11,7 @@ import {
 	type GuildMember,
 	MediaChannel,
 	type Message,
+	MessageFlags,
 	type MessageReaction,
 	NewsChannel,
 	type PartialMessageReaction,
@@ -24,7 +25,7 @@ import {
 	type User,
 } from "discord.js";
 
-import type { ChatPort, IncomingMessage } from "./chat.ts";
+import type { ChatPort, IncomingMessage, SendOptions } from "./chat.ts";
 import type { Config } from "./config.ts";
 import { formatTimestamp, stripMention } from "./format.ts";
 import {
@@ -126,13 +127,15 @@ export class DiscordBridge implements ChatPort {
 
 	// ─── ChatPort ────────────────────────────────────────────────────────────
 
-	async send(threadId: string, content: string, nonce: string, replyToMessageId?: string): Promise<void> {
+	async send(threadId: string, content: string, nonce: string, options: SendOptions = {}): Promise<void> {
 		const thread = await this.#thread(threadId);
+		const replyToMessageId = options.replyToMessageId;
 		await thread.send({
 			content,
 			nonce,
 			enforceNonce: true,
-			allowedMentions: { parse: [], repliedUser: false },
+			allowedMentions: { parse: [], repliedUser: options.replyPing ?? false },
+			...(options.suppressEmbeds === true ? { flags: MessageFlags.SuppressEmbeds } : {}),
 			...(replyToMessageId === undefined ? {} : { reply: { messageReference: replyToMessageId, failIfNotExists: false } }),
 		});
 	}

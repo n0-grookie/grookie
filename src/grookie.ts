@@ -23,7 +23,7 @@ import {
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
-import { obj, oneOf, str } from "@earendil-works/pi-schema";
+import { bool, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 
 import type { ChatPort, IncomingMessage } from "./chat.ts";
 import type { ThinkingLevel } from "./config.ts";
@@ -309,12 +309,24 @@ export class Grookie {
 		const failureNotified = delivery?.failureNotified ?? 0;
 		let replyToMessageId = delivery?.replyToMessageId ?? undefined;
 
-		const advance = (to: number) =>
+		const advance = (to: number, consumeOptions = false) =>
 			conversation.commit(async (tx) => {
 				const doc = await tx.doc(Delivery, conversationId);
 				if (to > doc.through) doc.through = to;
 				doc.replyToMessageId = replyToMessageId ?? null;
+				if (consumeOptions) {
+					doc.replyPing = false;
+					doc.suppressEmbeds = false;
+				}
 			}, context);
+		const send = async (content: string, nonce: string) => {
+			const current = await this.harness.snapshot(Delivery, conversationId, context);
+			await this.#chat.send(threadId, content, nonce, {
+				...(replyToMessageId === undefined ? {} : { replyToMessageId }),
+				replyPing: current?.replyPing ?? false,
+				suppressEmbeds: current?.suppressEmbeds ?? false,
+			});
+		};
 
 		let cursor: Cursor | undefined;
 		let passed = through;
@@ -340,10 +352,10 @@ export class Grookie {
 					continue;
 				}
 				for (const [index, chunk] of splitForDiscord(text).entries()) {
-					await this.#chat.send(threadId, chunk, deliveryNonce(entry.id, index), replyToMessageId);
+					await send(chunk, deliveryNonce(entry.id, index));
 				}
 				passed = entry.id;
-				await advance(passed);
+				await advance(passed, true);
 			}
 			if (passed > through) await advance(passed);
 			cursor = page.next;
@@ -353,14 +365,12 @@ export class Grookie {
 		const failure = (await this.harness.snapshot(LiveDoc, conversationId, context))?.runFailure;
 		if (failure === undefined || QUIET_FAILURES.has(failure.reason) || failureNotified === failure.taskId) return;
 		const detail = failure.detail === undefined ? "" : `: ${failure.detail.slice(0, 300)}`;
-		await this.#chat.send(
-			threadId,
-			`I couldn't finish that (${failure.reason}${detail}). Please try again.`,
-			deliveryNonce(failure.taskId, -1),
-			replyToMessageId,
-		);
+		await send(`I couldn't finish that (${failure.reason}${detail}). Please try again.`, deliveryNonce(failure.taskId, -1));
 		await conversation.commit(async (tx) => {
-			(await tx.doc(Delivery, conversationId)).failureNotified = failure.taskId;
+			const doc = await tx.doc(Delivery, conversationId);
+			doc.failureNotified = failure.taskId;
+			doc.replyPing = false;
+			doc.suppressEmbeds = false;
 		}, context);
 	}
 
@@ -408,6 +418,26 @@ function deliverableText(message: AssistantMessage | undefined): string {
 function coreExtension(options: GrookieOptions): Extension {
 	const levels = options.thinkingLevels;
 	const tools: ToolRegistration[] = [
+		defineTool({
+			name: "set_response_options",
+			description:
+				"Set reply-ping and link-preview options for the next Discord message sent by this conversation. Call immediately before your answer, without answer text in the tool-call message. Unspecified options default to false; options remain until a message is sent.",
+			parameters: obj({ replyPing: opt(bool()), suppressEmbeds: opt(bool()) }),
+			execute: async (args, api, callContext) => {
+				const replyPing = args.replyPing ?? false;
+				const suppressEmbeds = args.suppressEmbeds ?? false;
+				await api.commit(async (tx) => {
+					const doc = await tx.doc(Delivery, api.conversationId);
+					doc.replyPing = replyPing;
+					doc.suppressEmbeds = suppressEmbeds;
+				}, callContext);
+				return {
+					output: [
+						{ type: "text", text: `Next Discord message options: replyPing=${replyPing}, suppressEmbeds=${suppressEmbeds}.` },
+					],
+				};
+			},
+		}),
 		defineTool({
 			name: "react_to_message",
 			description:

@@ -25,13 +25,19 @@ export const ThreadInfo = defineDoc<{ threadId: string; name: string }>({
  * The newest entry whose text has been posted to Discord. Delivery posts entries after it and advances it, so a
  * restart re-sends at most the entry it was posting (Discord drops the repeat by its nonce for a few minutes).
  */
-export const Delivery = defineDoc<{ through: number; failureNotified: number; replyToMessageId?: string | null }>({
+export const Delivery = defineDoc<{
+	through: number;
+	failureNotified: number;
+	replyToMessageId?: string | null;
+	replyPing?: boolean;
+	suppressEmbeds?: boolean;
+}>({
 	kind: "grookie.delivery",
 	version: 1,
 	scope: "conversation",
 	history: "latest",
 	fork: "initial",
-	initial: () => ({ through: 0, failureNotified: 0, replyToMessageId: null }),
+	initial: () => ({ through: 0, failureNotified: 0, replyToMessageId: null, replyPing: false, suppressEmbeds: false }),
 	checkpointWhen: () => true,
 });
 

@@ -11,7 +11,7 @@ import { defineExtension, defineTool, type Extension } from "@earendil-works/pi-
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { obj } from "@earendil-works/pi-schema";
 
-import type { ChatPort, IncomingMessage } from "./chat.ts";
+import type { ChatPort, IncomingMessage, SendOptions } from "./chat.ts";
 import type { ThinkingLevel } from "./config.ts";
 import { Grookie } from "./grookie.ts";
 import { Delivery } from "./state.ts";
@@ -25,15 +25,23 @@ class FakeChat implements ChatPort {
 	readonly typed: string[] = [];
 	readonly reactions: { threadId: string; messageId: string; emoji: string }[] = [];
 	readonly replies: { threadId: string; messageId: string; content: string }[] = [];
+	readonly sendOptions: { content: string; replyPing: boolean; suppressEmbeds: boolean }[] = [];
 	readonly #nonces = new Set<string>();
 	down = false;
 
-	async send(threadId: string, content: string, nonce: string, replyToMessageId?: string): Promise<void> {
+	async send(threadId: string, content: string, nonce: string, options: SendOptions = {}): Promise<void> {
 		if (this.down) throw new Error("Discord is down");
 		if (this.#nonces.has(nonce)) return;
 		this.#nonces.add(nonce);
 		this.sent.push({ threadId, content });
-		if (replyToMessageId !== undefined) this.replies.push({ threadId, messageId: replyToMessageId, content });
+		this.sendOptions.push({
+			content,
+			replyPing: options.replyPing ?? false,
+			suppressEmbeds: options.suppressEmbeds ?? false,
+		});
+		if (options.replyToMessageId !== undefined) {
+			this.replies.push({ threadId, messageId: options.replyToMessageId, content });
+		}
 	}
 	/** Discord only remembers nonces for a few minutes; a long outage forgets them. */
 	forgetNonces(): void {
@@ -144,7 +152,13 @@ test("opening a thread clears a stored turn limit", async () => {
 
 test("an answer committed while Discord was down is posted after a restart", async () => {
 	const { faux, chat, open } = await setup("outbox");
-	faux.setResponses([fauxAssistantMessage("Answer one.")]);
+	faux.setResponses([
+		fauxAssistantMessage(
+			fauxToolCall("set_response_options", { replyPing: true, suppressEmbeds: true }),
+			{ stopReason: "toolUse" },
+		),
+		fauxAssistantMessage("Answer one."),
+	]);
 	chat.down = true;
 	const first = await open();
 	await first.ingest(message("m1", "question"));
@@ -162,6 +176,7 @@ test("an answer committed while Discord was down is posted after a restart", asy
 	const second = await open();
 	await until(() => chat.sent.length === 1, "the delivery after restart");
 	assert.deepEqual(chat.replies, [{ threadId: "thread-1", messageId: "m1", content: "Answer one." }]);
+	assert.deepEqual(chat.sendOptions, [{ content: "Answer one.", replyPing: true, suppressEmbeds: true }]);
 	// Seen again in catch-up after the restart: no second run, no second post.
 	await second.ingest(message("m1", "question"));
 	await idle(second);
@@ -171,6 +186,36 @@ test("an answer committed while Discord was down is posted after a restart", asy
 		["Answer one."],
 	);
 	await second.close();
+});
+
+test("response options apply once and unspecified options default to false", async () => {
+	const { faux, chat, open } = await setup("response-options");
+	faux.setResponses([
+		fauxAssistantMessage(
+			fauxToolCall("set_response_options", { replyPing: true, suppressEmbeds: true }),
+			{ stopReason: "toolUse" },
+		),
+		fauxAssistantMessage("One."),
+		fauxAssistantMessage(fauxToolCall("set_response_options", { suppressEmbeds: true }), { stopReason: "toolUse" }),
+		fauxAssistantMessage("Two."),
+		fauxAssistantMessage("Three."),
+	]);
+	const grookie = await open();
+	await grookie.ingest(message("m1", "one"));
+	await idle(grookie);
+	await until(() => chat.sent.length === 1, "the first answer");
+	await grookie.ingest(message("m2", "two"));
+	await idle(grookie);
+	await until(() => chat.sent.length === 2, "the second answer");
+	await grookie.ingest(message("m3", "three"));
+	await idle(grookie);
+	await until(() => chat.sent.length === 3, "the third answer");
+	assert.deepEqual(chat.sendOptions, [
+		{ content: "One.", replyPing: true, suppressEmbeds: true },
+		{ content: "Two.", replyPing: false, suppressEmbeds: true },
+		{ content: "Three.", replyPing: false, suppressEmbeds: false },
+	]);
+	await grookie.close();
 });
 
 test("a failed run is reported in the thread once, and the next message still runs", async () => {
