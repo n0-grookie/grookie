@@ -9,7 +9,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { defineExtension, defineTool, type Extension } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { obj } from "@earendil-works/pi-schema";
+import { obj, str } from "@earendil-works/pi-schema";
 
 import type { ChatPort, IncomingMessage } from "./chat.ts";
 import type { ThinkingLevel } from "./config.ts";
@@ -360,6 +360,44 @@ test("extra pi-durable extensions can be supplied statically", async () => {
 	await idle(grookie);
 	await until(() => chat.sent.length === 1, "the answer");
 	assert.equal(chat.sent[0]!.content, "Heads.");
+	await grookie.close();
+});
+
+test("code mode calls conversation tools inside an isolated QuickJS sandbox", async () => {
+	const echo = defineExtension({
+		name: "echo",
+		tools: [
+			defineTool({
+				name: "echo_value",
+				description: "Echo a value",
+				parameters: obj({ value: str() }),
+				execute: async (args) => ({ output: [{ type: "text", text: args.value }] }),
+			}),
+		],
+	});
+	const { faux, chat, open } = await setup("codemode", { extensions: [echo] });
+	faux.setResponses([
+		fauxAssistantMessage(
+			fauxToolCall("codemode", {
+				code: [
+					'const echoed = await tools.echo_value({ value: "hello from QuickJS" });',
+					"return `${echoed}|${typeof process}|${typeof require}|${typeof fetch}`;",
+				].join("\n"),
+			}),
+			{ stopReason: "toolUse" },
+		),
+		fauxAssistantMessage("Code mode worked."),
+	]);
+	const grookie = await open();
+	await grookie.ingest(message("m1", "run some JavaScript"));
+	await idle(grookie);
+	await until(() => chat.sent.length === 1, "the answer");
+	assert.equal(chat.sent[0]!.content, "Code mode worked.");
+
+	const { messages } = await (await grookie.conversationOf("thread-1"))!.context(BACKGROUND_CONTEXT);
+	const results = messages.filter((m) => m.role === "toolResult").map((m) => JSON.stringify(m));
+	const result = results.find((text) => text.includes("hello from QuickJS"));
+	assert.match(result!, /hello from QuickJS\|undefined\|undefined\|undefined/);
 	await grookie.close();
 });
 

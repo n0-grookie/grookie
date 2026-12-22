@@ -1,6 +1,7 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { Models } from "@earendil-works/pi-ai/models";
+import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import {
 	AssistantEntry,
 	configure,
@@ -20,6 +21,7 @@ import {
 	type Storage,
 	type ToolRegistration,
 } from "@earendil-works/pi-durable";
+import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
@@ -74,6 +76,7 @@ export class Grookie {
 	readonly #chat: ChatPort;
 	readonly #options: GrookieOptions;
 	readonly #plugins: WorkspacePlugins;
+	readonly #codemode: CodemodeSandbox;
 	readonly #log: Log;
 	/** Per-thread queue, so a thread's conversation is created once. */
 	readonly #threadLocks = new Map<string, Promise<unknown>>();
@@ -83,11 +86,12 @@ export class Grookie {
 	#observer: { detach(): void } | undefined;
 	#closed = false;
 
-	private constructor(harness: Harness, options: GrookieOptions, plugins: WorkspacePlugins) {
+	private constructor(harness: Harness, options: GrookieOptions, plugins: WorkspacePlugins, codemode: CodemodeSandbox) {
 		this.harness = harness;
 		this.#chat = options.chat;
 		this.#options = options;
 		this.#plugins = plugins;
+		this.#codemode = codemode;
 		this.#log = options.log ?? console;
 	}
 
@@ -95,8 +99,10 @@ export class Grookie {
 		const log = options.log ?? console;
 		const registry = createRegistry();
 		const plugins = new WorkspacePlugins(options.workspaceDir, registry, log);
+		const codemode = new CodemodeSandbox({ memoryLimitBytes: 256 * 1024 * 1024 });
 		registry.install(CodingTools);
 		registry.install(createToolSearchExtension());
+		registry.install(createCodemodeExtension({ sandbox: codemode, models: false }));
 		registry.install(coreExtension(options));
 		registry.install(plugins.extension());
 		for (const extension of options.extensions ?? []) registry.install(extension);
@@ -120,7 +126,7 @@ export class Grookie {
 			},
 			context,
 		);
-		const grookie = new Grookie(harness, options, plugins);
+		const grookie = new Grookie(harness, options, plugins, codemode);
 		grookie.#start();
 		return grookie;
 	}
@@ -178,6 +184,7 @@ export class Grookie {
 		for (const state of this.#delivery.values()) if (state.timer !== undefined) clearTimeout(state.timer);
 		this.#delivery.clear();
 		await this.harness.close(context);
+		await this.#codemode.close();
 		await this.#plugins.close();
 	}
 
