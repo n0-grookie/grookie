@@ -1,6 +1,7 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { Models } from "@earendil-works/pi-ai/models";
+import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import {
 	AssistantEntry,
 	configure,
@@ -20,10 +21,11 @@ import {
 	type Storage,
 	type ToolRegistration,
 } from "@earendil-works/pi-durable";
+import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
-import { obj, oneOf, str } from "@earendil-works/pi-schema";
+import { arr, obj, oneOf, str } from "@earendil-works/pi-schema";
 
 import type { ChatPort, IncomingMessage } from "./chat.ts";
 import type { ThinkingLevel } from "./config.ts";
@@ -52,8 +54,10 @@ export interface GrookieOptions {
 }
 
 const PERSONA = `You are Grookie, a calm and useful companion in the company Discord.
-You answer messages in Discord threads. Each user message starts with its time and the author's display name.
-Several people may talk in one thread; address them by name when it helps. Write your replies as plain messages,
+You answer messages in Discord threads. Messages look like [msg1584987982522355823 Philipp]: Hi! and reactions like
+[Philipp reacted with :wave: to msg1584987982522355823]. Joining a thread does not inject its earlier history; in code
+mode, use tools.thread.messages() to read recent history on demand. Several people may talk in one thread; address them
+by name when it helps. Write your replies as plain messages,
 without a timestamp or name in front. Not every message or reaction needs an answer: when an event is directed at
 someone else or needs no response, call stay_silent instead of writing a reply. Use react_to_message for an emoji
 response; it ends the run, so include any text you want posted in that same assistant message.
@@ -74,6 +78,7 @@ export class Grookie {
 	readonly #chat: ChatPort;
 	readonly #options: GrookieOptions;
 	readonly #plugins: WorkspacePlugins;
+	readonly #codemode: CodemodeSandbox;
 	readonly #log: Log;
 	/** Per-thread queue, so a thread's conversation is created once. */
 	readonly #threadLocks = new Map<string, Promise<unknown>>();
@@ -83,11 +88,12 @@ export class Grookie {
 	#observer: { detach(): void } | undefined;
 	#closed = false;
 
-	private constructor(harness: Harness, options: GrookieOptions, plugins: WorkspacePlugins) {
+	private constructor(harness: Harness, options: GrookieOptions, plugins: WorkspacePlugins, codemode: CodemodeSandbox) {
 		this.harness = harness;
 		this.#chat = options.chat;
 		this.#options = options;
 		this.#plugins = plugins;
+		this.#codemode = codemode;
 		this.#log = options.log ?? console;
 	}
 
@@ -95,9 +101,12 @@ export class Grookie {
 		const log = options.log ?? console;
 		const registry = createRegistry();
 		const plugins = new WorkspacePlugins(options.workspaceDir, registry, log);
+		const codemode = new CodemodeSandbox({ memoryLimitBytes: 256 * 1024 * 1024 });
 		registry.install(CodingTools);
 		registry.install(createToolSearchExtension());
+		registry.install(createCodemodeExtension({ sandbox: codemode, models: false }));
 		registry.install(coreExtension(options));
+		registry.install(threadExtension(options));
 		registry.install(plugins.extension());
 		for (const extension of options.extensions ?? []) registry.install(extension);
 		await plugins.reload();
@@ -120,7 +129,7 @@ export class Grookie {
 			},
 			context,
 		);
-		const grookie = new Grookie(harness, options, plugins);
+		const grookie = new Grookie(harness, options, plugins, codemode);
 		grookie.#start();
 		return grookie;
 	}
@@ -178,6 +187,7 @@ export class Grookie {
 		for (const state of this.#delivery.values()) if (state.timer !== undefined) clearTimeout(state.timer);
 		this.#delivery.clear();
 		await this.harness.close(context);
+		await this.#codemode.close();
 		await this.#plugins.close();
 	}
 
@@ -401,7 +411,7 @@ function coreExtension(options: GrookieOptions): Extension {
 		defineTool({
 			name: "react_to_message",
 			description:
-				"Add an emoji reaction to the Discord message ID shown in the triggering event and end the run. Call it by itself; include any reply text in the same assistant message, since no text means no Discord post.",
+				"Add an emoji reaction to the numeric Discord message ID in the triggering msg… reference and end the run. Call it by itself; include any reply text in the same assistant message, since no text means no Discord post.",
 			parameters: obj({ emoji: str({ minLength: 1, maxLength: 128 }), messageId: str({ minLength: 1 }) }),
 			execute: async (args, api, callContext) => {
 				const info = await api.snapshot(ThreadInfo, api.conversationId, callContext);
@@ -466,5 +476,50 @@ function coreExtension(options: GrookieOptions): Extension {
 			),
 		],
 		tools,
+	});
+}
+
+const threadMessageSchema = obj({
+	id: str({ description: "msg followed by the raw Discord message ID." }),
+	authorId: str(),
+	authorName: str(),
+	at: str({ description: "Creation time, formatted as YYYY-MM-DD HH:MM UTC." }),
+	text: str(),
+});
+
+function threadExtension(options: GrookieOptions): Extension {
+	return defineExtension({
+		name: "grookie-thread",
+		namespace: {
+			name: "thread",
+			description: "Read recent Discord thread history on demand.",
+			instructions: "messages() returns up to 100 recent messages, oldest first, without submitting them as turns.",
+		},
+		tools: [
+			defineTool({
+				name: "thread__messages",
+				description: "List up to 100 recent Discord thread messages, oldest first.",
+				parameters: obj({}),
+				structuredOutputSchema: arr(threadMessageSchema),
+				callers: ["tools"],
+				replay: "safe",
+				execute: async (_args, api, context) => {
+					const info = await api.snapshot(ThreadInfo, api.conversationId, context);
+					if (info === undefined || info.threadId === "") throw new Error("This conversation has no Discord thread");
+					const messages = await options.chat.listMessages(info.threadId);
+					const values = messages.map((message) => ({
+						id: `msg${message.messageId}`,
+						authorId: message.authorId,
+						authorName: message.authorName,
+						at: formatTimestamp(message.createdAt),
+						text: message.text,
+					}));
+					return {
+						output: [{ type: "text", text: JSON.stringify(values) }],
+						structuredOutput: values,
+					};
+				},
+			}),
+		],
 	});
 }

@@ -20,10 +20,13 @@ export function formatForModel(message: {
 	at: string;
 	text: string;
 	messageId: string;
-	reaction?: { targetMessageId: string };
+	reaction?: { targetMessageId: string; emoji: string };
 }): string {
-	const target = message.reaction?.targetMessageId ?? message.messageId;
-	return `[${message.at}] ${message.authorName}: ${message.text}\n[Discord message ID: ${target}]`;
+	if (message.reaction !== undefined) {
+		return `[${message.authorName} reacted with ${message.reaction.emoji} to msg${message.reaction.targetMessageId}]`;
+	}
+	if (message.messageId.startsWith("lead-intake:")) return `[${message.at}] ${message.authorName}: ${message.text}`;
+	return `[msg${message.messageId} ${message.authorName}]: ${message.text}`;
 }
 
 /** A Discord nonce (at most 25 characters) that is the same every time one piece of one entry is posted. */

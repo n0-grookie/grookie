@@ -8,6 +8,8 @@ export interface ChatPort {
 	react(threadId: string, messageId: string, emoji: string): Promise<void>;
 	/** Stop receiving the thread's messages unless mentioned again. */
 	leave(threadId: string): Promise<void>;
+	/** Read up to 100 recent messages, oldest first, with thread-read permission checks. */
+	listMessages(threadId: string): Promise<IncomingMessage[]>;
 }
 
 /** One chat message Grookie should answer, already checked against the allowed roles. */

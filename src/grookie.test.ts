@@ -23,6 +23,8 @@ class FakeChat implements ChatPort {
 	readonly left: string[] = [];
 	readonly typed: string[] = [];
 	readonly reactions: { threadId: string; messageId: string; emoji: string }[] = [];
+	readonly history: IncomingMessage[] = [];
+	readonly listCalls: string[] = [];
 	readonly #nonces = new Set<string>();
 	down = false;
 
@@ -44,6 +46,10 @@ class FakeChat implements ChatPort {
 	}
 	async leave(threadId: string): Promise<void> {
 		this.left.push(threadId);
+	}
+	async listMessages(threadId: string): Promise<IncomingMessage[]> {
+		this.listCalls.push(threadId);
+		return this.history.filter((message) => message.threadId === threadId).slice(-100);
 	}
 }
 
@@ -361,6 +367,44 @@ test("extra pi-durable extensions can be supplied statically", async () => {
 	await until(() => chat.sent.length === 1, "the answer");
 	assert.equal(chat.sent[0]!.content, "Heads.");
 	await grookie.close();
+});
+
+test("code mode reads history on demand without host globals or history turns", async () => {
+	const { faux, chat, open } = await setup("codemode-history");
+	chat.history.push(message("old-1", "older one"), message("old-2", "older two"));
+	faux.setResponses([
+		fauxAssistantMessage(
+			fauxToolCall("codemode", {
+				code: [
+					"const messages = await tools.thread.messages();",
+					"return `${messages.length}|${messages.map((message) => message.id).join(\",\")}|${messages[0].text}|${typeof process}|${typeof require}|${typeof fetch}`;",
+				].join("\n"),
+			}),
+			{ stopReason: "toolUse" },
+		),
+		fauxAssistantMessage("Done."),
+	]);
+
+	const first = await open();
+	await first.ingest(message("m1", "hi"));
+	await idle(first);
+	await until(() => chat.sent.length === 1, "the answer");
+	assert.deepEqual(chat.listCalls, ["thread-1"]);
+	await first.close();
+
+	const second = await open();
+	await idle(second);
+	assert.deepEqual(chat.listCalls, ["thread-1"], "opening must not fetch history");
+	assert.equal(chat.sent.length, 1);
+	const { messages } = await (await second.conversationOf("thread-1"))!.context(BACKGROUND_CONTEXT);
+	const users = messages.filter((message) => message.role === "user");
+	assert.equal(users.length, 1, "history must not become extra user turns");
+	assert.match(JSON.stringify(users[0]), /\[msgm1 Ann\]: hi/);
+	const results = messages.filter((message) => message.role === "toolResult").map((message) => JSON.stringify(message));
+	assert.ok(
+		results.some((text) => text.includes("2|msgold-1,msgold-2|older one|undefined|undefined|undefined")),
+	);
+	await second.close();
 });
 
 test("lead intake markers persist across restarts", async () => {

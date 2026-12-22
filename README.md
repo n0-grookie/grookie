@@ -8,7 +8,8 @@ call is committed to SQLite before anything is shown, so a crash or restart pick
 
 - Answers `@Grookie` mentions from members with an allowed role, in a thread it creates, and every later message in
   threads it is a member of. One thread is one durable conversation.
-- Has file and shell tools in its workspace directory (`read`, `write`, `edit`, `bash`).
+- Has file and shell tools in its workspace directory (`read`, `write`, `edit`, `bash`), plus durable QuickJS code mode.
+  `tools.thread.messages()` reads recent history on demand; joining a thread does not backfill it.
 - Can raise its own thinking level for hard tasks (`set_thinking_level`) and leave threads (`leave_thread`).
 - Can extend itself by writing skills, extensions, or MCP server configs into `$GROOKIE_WORKSPACE/.grookie/` and
   calling `reload_plugins`.
@@ -33,8 +34,7 @@ Plugins live in `$GROOKIE_WORKSPACE/.grookie/` and are loaded at startup and whe
 
 | Situation | What happens |
 |---|---|
-| The same message arrives twice (live and in catch-up, or across a restart) | Submitted with `discord:<message id>` as the request ID: answered once. |
-| Grookie was offline or disconnected | Every gateway (re)identify scans the last hour (`GROOKIE_CATCH_UP_MINUTES`) of readable channels and threads. |
+| The same message arrives more than once | Submitted with `discord:<message id>` as the request ID: answered once. |
 | The process dies mid-answer | `harness.resume()` continues the run. A model request cut off is retried; a non-replay-safe tool call (like `bash`) reports `interrupted` to the model instead of running twice. |
 | Discord is down when the answer is ready | Delivery is an outbox: answers are posted in order, and a per-conversation cursor records what was posted. Unposted answers go out on the next pass or after a restart. |
 | A post went out but the cursor did not advance | The post is re-sent with the same nonce, which Discord drops for a few minutes; after a longer outage one message may repeat. |
